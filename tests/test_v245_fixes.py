@@ -66,3 +66,17 @@ class DedupeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForwardStateFieldTests(unittest.TestCase):
+    def test_last_msg_at_is_allowed_and_numbered(self):
+        from otp_forward import forward_state
+        st = forward_state({"otp_forward_state": {"initialized": True, "last_msg_at": 123}})
+        self.assertEqual(st["last_msg_at"], 123)
+        st2 = forward_state({"otp_forward_state": {"initialized": True}})
+        self.assertEqual(st2["last_msg_at"], 0)
+
+    def test_unknown_state_key_still_rejected(self):
+        from otp_forward import forward_state
+        with self.assertRaises(SafeError):
+            forward_state({"otp_forward_state": {"initialized": True, "totally_unknown": 1}})

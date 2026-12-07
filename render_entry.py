@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -107,6 +108,35 @@ def _bootstrap_from_ssh() -> None:
             c2.close()
 
 
+def _prune_profiles() -> None:
+    """Boot-time profile prune (PRUNE_PROFILES env, comma-separated).
+
+    The owner asked to drop logged-out/terminated sessions from the bot. The
+    Render disk cannot be SSH-edited, so removal happens here once per boot:
+    the keys leave config.json profiles (bot rebuilds its registry without
+    them). Account folders and their state files stay on disk untouched."""
+    raw = os.environ.get("PRUNE_PROFILES", "").strip()
+    if not raw:
+        return
+    keys = {k.strip() for k in raw.split(",") if k.strip()}
+    cfg_path = ROOT / "config.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        before = [str(k) for k in (cfg.get("profiles") or [])]
+        after = [k for k in before if k not in keys]
+        if after == before:
+            return
+        cfg["profiles"] = after
+        fd, tmp = tempfile.mkstemp(prefix=".cfg-", suffix=".tmp", dir=cfg_path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(cfg, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp, cfg_path)
+        print(f"[render_entry] pruned profiles: {sorted(before - set(after)) if hasattr(before,'__sub__') else sorted(set(before)-set(after))}", flush=True)
+    except (OSError, ValueError) as error:
+        print(f"[render_entry] prune skipped ({type(error).__name__})", flush=True)
+
+
 def _file_age(path: Path) -> int | None:
     try:
         return max(0, int(time.time() - path.stat().st_mtime))
@@ -182,6 +212,10 @@ def _dashboard_html() -> str:
         forwarded = int(st.get("forwarded") or 0)
         until = int(d.get("reset_until_date") or 0)
         status = str(d.get("reset_status") or "")
+        guard = d.get("protection_state") or {}
+        devices = int(guard.get("other_devices") or 0) if guard.get("initialized") else None
+        guard_check = int(guard.get("last_check") or 0)
+        last_msg = int(st.get("last_msg_at") or 0)
 
         if status == "waiting" and until > now:
             reset_line = f"Reset: {_esc(_fmt_countdown(until, now))} baaki"
@@ -200,15 +234,33 @@ def _dashboard_html() -> str:
         else:
             state_chip = ("red", "DHYAAN: " + _esc(err))
 
-        queue_line = f"Queue: {pending} pending (safe)" if pending else "Queue: khaali"
+        queue_line = f"{pending} pending (safe)" if pending else "khaali"
+        if last_msg > 0:
+            last_msg_line = f"{_esc(_fmt_countdown(int(now), last_msg))} pehle aaya tha"
+        else:
+            last_msg_line = "abhi tak kuch nahi aaya"
+        if devices is not None:
+            if guard_check > 0:
+                dev_line = f"{devices} baaki ( {_esc(_fmt_countdown(int(now), guard_check))} pehle dekha)"
+            else:
+                dev_line = f"{devices} baaki"
+        else:
+            dev_line = "— (lock off)"
+        if status == "waiting" and until > now:
+            live_attr = f' data-until="{until}"'
+            countdown_html = f'<span class="cd"{live_attr}>{_esc(_fmt_countdown(until, now))}</span>'
+        else:
+            countdown_html = "—"
         cards.append(f"""
       <div class="card">
         <div class="top"><span class="name">{_esc(label)}</span>
           <span class="chip {state_chip[0]}">{state_chip[1]}</span></div>
         <div class="chiprow"><span class="chip {reset_chip[0]}">{reset_chip[1]}</span></div>
-        <div class="row">{reset_line}</div>
-        <div class="row">Forward kiye (total): {forwarded}</div>
-        <div class="row">{queue_line}</div>
+        <div class="row big">Reset countdown: {countdown_html}</div>
+        <div class="row">📩 Last OTP msg: {last_msg_line}</div>
+        <div class="row">📱 Devices (baaki): {dev_line}</div>
+        <div class="row">➡️ Forward kiye (total): {forwarded}</div>
+        <div class="row">📋 Queue: {queue_line}</div>
       </div>""")
 
     body = "".join(cards) or "<p class='empty'>Data abhi load nahi hua — thodi der me dobara dekho.</p>"
@@ -216,7 +268,7 @@ def _dashboard_html() -> str:
 <html lang="hi"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="30">
+<meta http-equiv="refresh" content="15">
 <title>Bot Status — Live</title>
 <style>
   * {{ margin:0; padding:0; box-sizing:border-box; }}
@@ -243,6 +295,8 @@ def _dashboard_html() -> str:
   .chip.red {{ background:rgba(239,68,68,.16); color:#f87171; }}
   .chip.gray {{ background:rgba(148,163,184,.14); color:#cbd5e1; }}
   .row {{ color:#a9b7cc; font-size:13px; margin-top:8px; }}
+  .row.big {{ color:#dbe6f3; font-size:14px; }}
+  .cd {{ font-variant-numeric:tabular-nums; color:#fbbf24; font-weight:700; }}
   .empty {{ color:#94a3b8; margin-top:30px; }}
   footer {{ margin-top:34px; color:#64748b; font-size:12px; text-align:center; }}
   .live {{ color:#4ade80; }}
@@ -252,7 +306,23 @@ def _dashboard_html() -> str:
   <div class="sub">Live dashboard — har 30 second me apne aap update hota hai · phone numbers kabhi nahi dikhte</div>
   <div class="grid">{body}</div>
   <footer>Updated: <span class="live">{_esc(updated)}</span> · Hosted on Render · 24×7</footer>
-</div></body></html>"""
+</div>
+<script>
+function tick() {{
+  document.querySelectorAll('[data-until]').forEach(function (el) {{
+    var rem = parseInt(el.dataset.until, 10) * 1000 - Date.now();
+    if (rem <= 0) {{ el.textContent = 'ab'; return; }}
+    var s = Math.floor(rem / 1000);
+    var d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600),
+        m = Math.floor((s % 3600) / 60), x = s % 60;
+    el.textContent = (d ? d + 'd ' : '') +
+      String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' +
+      String(x).padStart(2, '0');
+  }});
+}}
+setInterval(tick, 1000); tick();
+</script>
+</body></html>"""
 
 
 def _safe_status_payload() -> dict:
@@ -347,6 +417,7 @@ def main() -> int:
     thread.start()
     _sync_code_to_data_dir()
     _bootstrap_from_ssh()
+    _prune_profiles()
     # Clean stale lock/heartbeats before starting bot.py.
     for stale in ("bot.lock", ".host_standby", ".shutdown_requested"):
         (DATA_DIR / stale).unlink(missing_ok=True)

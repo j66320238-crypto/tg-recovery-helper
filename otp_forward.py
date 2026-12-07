@@ -74,14 +74,14 @@ def message_id(value) -> int:
 def forward_state(data: dict) -> dict:
     raw = data.get(STATE_KEY, {})
     allowed = {"initialized", "cursor", "scan", "pending", "last_check", "retry_at",
-               "fwd_retry_at", "flood_strikes",
+               "fwd_retry_at", "flood_strikes", "last_msg_at",
                "error", "error_notified", "notify_retry_at", "delivery_error",
                "forwarded", "dropped", "dropped_notified",
                "target_unblocked", "last_unblock_at", "otp_ids"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SafeError("OTP-forward state is invalid. Restore its private backup.")
     state = {"initialized": False, "cursor": 0, "scan": {}, "pending": [], "last_check": 0,
-             "retry_at": 0, "fwd_retry_at": 0, "flood_strikes": 0,
+             "retry_at": 0, "fwd_retry_at": 0, "flood_strikes": 0, "last_msg_at": 0,
              "error": "", "error_notified": "", "notify_retry_at": 0,
              "delivery_error": "", "forwarded": 0, "dropped": 0, "dropped_notified": 0,
              "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": []}
@@ -89,6 +89,7 @@ def forward_state(data: dict) -> dict:
     if not isinstance(state["initialized"], bool):
         raise SafeError("Invalid OTP-forward baseline flag.")
     for key in ("cursor", "last_check", "retry_at", "fwd_retry_at", "flood_strikes",
+                "last_msg_at",
                 "notify_retry_at", "forwarded", "dropped", "dropped_notified",
                 "target_unblocked", "last_unblock_at"):
         state[key] = number(state[key])
@@ -248,6 +249,10 @@ class OtpForwarder:
                             or any(e.message_id <= state["cursor"] for e in events))
                     if done:
                         new_ids = sorted(set(collected))
+                        if new_ids:
+                            # v2.45: remember when the newest 777000 message
+                            # actually landed, for the owner dashboard.
+                            state["last_msg_at"] = int(self.clock())
                         if lock_on and new_ids:
                             merged = list(state["pending"])
                             for mid in new_ids:
