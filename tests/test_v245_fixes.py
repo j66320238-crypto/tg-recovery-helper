@@ -1,6 +1,7 @@
 """v2.45 gates: bounded off-loop state I/O (_io) — the loop never waits on NFS."""
 import asyncio
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -80,3 +81,62 @@ class ForwardStateFieldTests(unittest.TestCase):
         from otp_forward import forward_state
         with self.assertRaises(SafeError):
             forward_state({"otp_forward_state": {"initialized": True, "totally_unknown": 1}})
+
+
+class RuntimeSyncBackTests(unittest.TestCase):
+    def _owner_cls(self):
+        import sessions
+        for name in dir(sessions):
+            obj = getattr(sessions, name)
+            if isinstance(obj, type) and getattr(obj, "_runtime_copy", None):
+                return obj
+        raise AssertionError("_runtime_copy owner class not found")
+
+    def _fresh_source(self, tmpdir):
+        import sqlite3 as s3
+        src = Path(tmpdir) / "acct.session"
+        con = s3.connect(src)
+        con.execute("create table t(k text primary key, v int)")
+        con.execute("insert into t values('a', 1)")
+        con.commit()
+        con.close()
+        return src
+
+    def test_aged_runtime_state_folds_back_into_durable(self):
+        import os
+        import sqlite3 as s3
+        import time as t
+        cls = self._owner_cls()
+        tmpdir = tempfile.mkdtemp(prefix="sync-test-")
+        src = self._fresh_source(tmpdir)
+        inst = cls.__new__(cls)
+        target = inst._runtime_copy(src, "telethon")
+        self.assertTrue(target.exists())
+        con = s3.connect(target)
+        con.execute("insert into t values('b', 2)")
+        con.commit()
+        con.close()
+        old = t.time() - 3600
+        os.utime(target, (old, old))
+        inst._runtime_copy(src, "telethon")  # second call: aged + differing -> sync
+        con = s3.connect(src)
+        row = con.execute("select v from t where k='b'").fetchone()
+        con.close()
+        self.assertEqual(row, (2,), "runtime state must fold back into the durable file")
+
+    def test_fresh_runtime_copy_is_not_synced_immediately(self):
+        import sqlite3 as s3
+        cls = self._owner_cls()
+        tmpdir = tempfile.mkdtemp(prefix="sync-fresh-")
+        src = self._fresh_source(tmpdir)
+        inst = cls.__new__(cls)
+        target = inst._runtime_copy(src, "telethon")
+        con = s3.connect(target)
+        con.execute("insert into t values('b', 2)")
+        con.commit()
+        con.close()
+        inst._runtime_copy(src, "telethon")  # freshly written this boot -> no sync yet
+        con = s3.connect(src)
+        row = con.execute("select count(*) from t where k='b'").fetchone()
+        con.close()
+        self.assertEqual(row, (0,), "a just-created runtime copy must not churn the durable file")

@@ -11,6 +11,7 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -924,6 +925,14 @@ class SessionManager:
         private_mode(folder.parent, directory=True)
         private_mode(folder, directory=True)
         target = folder / "account.session"
+        if target.exists():
+            self._sync_runtime_back(source, target, digest)
+            if base is not None:
+                # Stale siblings keyed by an older durable state are redundant
+                # once the freshest runtime state is folded back.
+                for stale in base.glob(name_digest + "-*"):
+                    if stale.name != folder.parent.name:
+                        shutil.rmtree(stale, ignore_errors=True)
         if not target.exists():
             # v2.42 audit fix: copy ATOMICALLY. A crash or watchdog kill in the
             # middle of sqlite's backup() used to leave a half-written
@@ -942,6 +951,36 @@ class SessionManager:
             os.replace(tmp, target)
             private_mode(target)
         return target
+
+    def _sync_runtime_back(self, source: Path, target: Path, digest: str) -> None:
+        # v2.45d: the runtime copy is the one the app actually writes (auth
+        # state, sequence, salts). tmpfs dies with the container, so before a
+        # rebuild-from-durable could silently lose that newer state, fold it
+        # back into the durable original — atomically, and only when the
+        # contents really differ and the runtime has seen real use (>120s old,
+        # so a fresh same-content copy never churns). Best-effort: any failure
+        # leaves the durable file untouched and still lets the bot connect.
+        try:
+            if hashlib.sha256(target.read_bytes()).hexdigest()[:20] == digest:
+                return  # Identical content: nothing to fold back.
+            if time.time() - target.stat().st_mtime < 120:
+                return  # Written by this boot; let the app use it first.
+            tmp = source.parent / (source.name + ".sync-tmp")
+            tmp.unlink(missing_ok=True)
+            rt = sqlite3.connect("file:" + quote(str(target)) + "?mode=ro", uri=True)
+            dst = sqlite3.connect(tmp)
+            try:
+                rt.backup(dst)
+            finally:
+                dst.close()
+                rt.close()
+            os.replace(tmp, source)
+            private_mode(source)
+        except (OSError, sqlite3.DatabaseError):
+            try:
+                (source.parent / (source.name + ".sync-tmp")).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     async def ensure(self):
         async with self.connect_lock:

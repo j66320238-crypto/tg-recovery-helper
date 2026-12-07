@@ -132,7 +132,7 @@ def _prune_profiles() -> None:
             json.dump(cfg, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
         os.replace(tmp, cfg_path)
-        print(f"[render_entry] pruned profiles: {sorted(before - set(after)) if hasattr(before,'__sub__') else sorted(set(before)-set(after))}", flush=True)
+        print(f"[render_entry] pruned profiles: {sorted(set(before) - set(after))}", flush=True)
     except (OSError, ValueError) as error:
         print(f"[render_entry] prune skipped ({type(error).__name__})", flush=True)
 
