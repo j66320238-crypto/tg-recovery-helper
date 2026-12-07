@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: tg-recovery-helper
+    runtime: python
+    plan: standard
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    startCommand: python -u render_entry.py
+    healthCheckPath: /health
+    disk:
+      name: bot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: BOT_DATA_DIR
+        value: /var/data/tg-recovery-helper
+      - key: RENDER_STATUS_KEY
+        generateValue: true

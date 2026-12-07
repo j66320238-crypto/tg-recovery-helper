@@ -1,0 +1,16 @@
+config.json
+.secret.key
+hosts.json
+accounts/
+sessions/
+backup_zips/
+.runtime/
+bot.log*
+bot.lock
+.heartbeat*
+.otp_heartbeat*
+.host_standby
+.shutdown_requested
+.venv/
+__pycache__/
+*.pyc

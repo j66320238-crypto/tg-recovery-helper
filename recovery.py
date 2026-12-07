@@ -1,0 +1,414 @@
+"""Durable, conservative recovery state machine. Telegram supplies every deadline.
+
+This module does not know bot tokens and never sends passwords to the UI.
+A restart can resume a pending operation, but cannot make an offline host run.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+
+from sessions import account_identity, public_error, retry_seconds
+from storage import SafeError, Store, Vault
+
+log = logging.getLogger(__name__)
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def when(value: int) -> str:
+    if not value:
+        return "not scheduled"
+    return datetime.fromtimestamp(int(value), IST).strftime("%d %b %Y, %H:%M:%S IST")
+
+
+def remaining(value: int, now: int) -> str:
+    seconds = max(0, int(value) - int(now))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes = seconds // 60
+    return f"{days}d {hours}h {minutes}m"
+
+
+class RecoveryEngine:
+    def __init__(self, store: Store, sessions, vault: Vault, clock: Callable = time.time):
+        self.store, self.sessions, self.vault, self.clock = store, sessions, vault, clock
+        self.lock = asyncio.Lock()
+
+    def now(self) -> int:
+        return int(self.clock())
+
+    def _notice(self, text: str) -> None:
+        self.store.queue(text)
+
+    def summary(self) -> str:
+        data = self.store.reload()
+        status = data["reset_status"]
+        lines = [f"Reset state: {status}", f"Phase: {data['phase']}"]
+        if status == "waiting":
+            if data["wait_kind"] == "cooldown":
+                deadline = int(data["retry_at"] or 0)
+                lines += [
+                    "Eligibility cooldown: the seven-day reset timer has NOT started yet.",
+                    f"Telegram allows another request at: {when(deadline)}",
+                ]
+            elif data["reset_until_date"]:
+                deadline = int(data["reset_until_date"])
+                lines += [
+                    f"Telegram's reset deadline: {when(deadline)}",
+                    f"Remaining: {remaining(deadline, self.now())}",
+                    "Do not start another reset. The saved job will resume after a restart.",
+                ]
+            else:
+                lines.append("A confirmed operation is being reconciled with Telegram.")
+            lines.append("Automatic action requires this program to be running and online.")
+        if data["password_apply_status"] == "manual_required":
+            lines.append("IMPORTANT: new 2FA was NOT confirmed. Set it in Telegram settings or use /setpassword.")
+        if data["password_apply_status"] == "enabled_unconfirmed":
+            lines.append("2FA is ON, but the bot cannot confirm which password was applied. Verify it in the Telegram app.")
+        if data["last_error_code"]:
+            lines.append(f"Last error class: {data['last_error_code']}")
+        return "\n".join(lines)
+
+    async def start(self, encrypted_password: str, hint: str, set_only: bool = False):
+        """Called only after an owner-only explicit confirmation in the UI."""
+        async with self.lock:
+            data = self.store.reload()
+            if data["reset_status"] == "waiting":
+                raise SafeError("A reset is already in progress. Use /status or /cancel; its timer was not restarted.")
+            self.vault.open(encrypted_password)  # Fail closed before any account change.
+            if not data["registered"] or not int(data.get("account_user_id") or 0):
+                raise SafeError("Verify this account's session and phone with /resetpassword or /verify first.")
+            adapter = await self.sessions.ensure()
+            info = await adapter.info()
+            if set_only and info.has_password:
+                raise SafeError("2FA is already ON. /setpassword will not change an existing password or start a reset.")
+            self.store.update(
+                pending_new_password=encrypted_password, pending_hint=hint,
+                reset_status="waiting", phase="requesting", wait_kind="",
+                reset_started_at=0, reset_until_date=0, retry_at=0,
+                next_attempt_at=0, password_apply_status="pending", last_error_code="",
+                password_action="set" if set_only else "reset",
+            )
+            log.info("Owner confirmed a recovery operation")
+            try:
+                if not info.has_password:
+                    self.store.update(phase="old_removed", password_apply_status="pending")
+                    self._notice("Telegram reports that 2FA is already OFF. No reset wait is needed; applying your confirmed new password.")
+                    await self._apply(adapter)
+                elif info.pending_reset_date:
+                    self._waiting(int(info.pending_reset_date), existing=True)
+                    if info.pending_reset_date <= self.now():
+                        await self._request(adapter)
+                else:
+                    await self._request(adapter)
+            except Exception as error:
+                self._defer(error)
+                raise SafeError(public_error(error)) from None
+
+    def _waiting(self, date: int, existing: bool = False):
+        if date <= 0:
+            raise SafeError("Telegram returned an invalid deadline. No deadline was guessed locally.")
+        self.store.update(
+            reset_status="waiting", phase="waiting", wait_kind="reset",
+            reset_started_at=self.store.data["reset_started_at"] or self.now(),
+            reset_until_date=date, retry_at=0, next_attempt_at=date, last_error_code="",
+        )
+        self._notice(
+            ("Attached to Telegram's existing reset timer. " if existing else "Telegram accepted the reset request (normally a seven-day timer). ")
+            + f"Deadline: {when(date)}. I will check automatically while running, and reconcile saved state after a restart. "
+            "This is a password reset, not account deletion."
+        )
+
+    def _finish_raw_removal(self):
+        """A removal-only (raw) job finished: the 2FA password is gone.
+
+        Jobs started without a pending password have nothing to apply; the
+        confirmation that Telegram removed the password IS the completion.
+        """
+        self.store.update(
+            reset_status="done", phase="done", wait_kind="", reset_until_date=0,
+            reset_started_at=0, retry_at=0, next_attempt_at=0,
+            password_apply_status="not_started", last_error_code="",
+        )
+        self._notice(
+            account_identity(self.store.reload()) + "\n\n"
+            "PASSWORD REMOVED: Telegram confirmed the 2FA password reset. "
+            "No new password was pending for this job, so nothing was applied. "
+            "This bot session was not logged out."
+        )
+
+    async def _request(self, adapter):
+        # Persist BEFORE calling a state-changing RPC. A crash must not lose intent.
+        if self.store.data.get("pending_new_password"):
+            self.vault.open(self.store.data["pending_new_password"])
+        self.store.update(phase="requesting")
+        result = await asyncio.wait_for(adapter.reset(), timeout=60)
+        if result.kind == "wait":
+            self._waiting(result.date)
+        elif result.kind == "cooldown":
+            if result.date <= self.now():
+                raise SafeError("Telegram returned a cooldown without a future date. State was preserved.")
+            self.store.update(
+                reset_status="waiting", phase="cooldown", wait_kind="cooldown",
+                retry_at=result.date, reset_until_date=0, next_attempt_at=result.date,
+                last_error_code="",
+            )
+            self._notice(
+                f"Telegram requires an eligibility cooldown until {when(result.date)}. "
+                "The seven-day reset has NOT started. The confirmed request will be retried then while the bot is online."
+            )
+        elif result.kind == "ok":
+            if not self.store.data.get("pending_new_password"):
+                self._finish_raw_removal()  # Removal-only job: the password is gone, nothing to apply.
+            else:
+                self.store.update(
+                    phase="old_removed", wait_kind="", reset_until_date=0,
+                    retry_at=0, next_attempt_at=0, password_apply_status="pending",
+                )
+                self._notice("Telegram confirmed removal of the old 2FA password. Applying the new password now.")
+                await self._apply(adapter)
+        else:
+            raise SafeError("An unknown reset response was received. No further account change was attempted.")
+
+    async def _apply(self, adapter):
+        """Never initiate another reset after the old password has been removed."""
+        data = self.store.reload()
+        if not data.get("pending_new_password"):
+            self._finish_raw_removal()  # Defensive: a raw job has no password to apply.
+            return
+        plaintext = self.vault.open(data["pending_new_password"])
+        info = await asyncio.wait_for(adapter.info(), timeout=40)
+        if info.has_password:
+            # It may have succeeded immediately before a crash, or the owner may
+            # have set a different password elsewhere. Do not overwrite or reset it.
+            self.store.update(
+                reset_status="done", phase="done", password_apply_status="enabled_unconfirmed",
+                pending_new_password="", pending_hint="", next_attempt_at=0, last_error_code="",
+            )
+            self._notice(
+                account_identity(self.store.reload()) + "\n\n"
+                "2FA is ON. This may be a successful password update from before a restart, "
+                "or a change you made in another app. I did not change or reset it again, and no email was requested. "
+                "Verify the password in Telegram. No password is sent in chat. This bot session was not logged out."
+            )
+            return
+        self.store.update(phase="applying", password_apply_status="applying")
+        try:
+            success = await asyncio.wait_for(adapter.set_password(plaintext, data["pending_hint"]), timeout=90)
+            if success is False:
+                raise SafeError("Telegram did not confirm the new password. Check 2FA in the Telegram app.")
+        finally:
+            plaintext = ""  # Best effort only; Python cannot guarantee memory erasure.
+        self.store.update(
+            reset_status="done", phase="done", password_apply_status="applied",
+            pending_new_password="", pending_hint="", next_attempt_at=0,
+            reset_until_date=0, retry_at=0, wait_kind="", last_error_code="",
+        )
+        names = []
+        try:
+            labels = await asyncio.wait_for(adapter.device_labels(), timeout=60)
+            names = [str((label.device or label.app) or "Unknown device") for label in labels
+                     if not getattr(label, "current", False)]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            names = []  # Device labels are display-only; the logout continues without them.
+        logged_out = ""
+        try:
+            logged = await asyncio.wait_for(adapter.reset_other_sessions(), timeout=90)
+            if logged:
+                listing = ", ".join(names[:8]) + (" …" if len(names) > 8 else "")
+                logged_out = (" All " + str(logged) + " other devices were logged out"
+                              + (": " + listing + "." if names else "."))
+                log.info("Password change: %d other sessions were logged out", logged)
+            else:
+                logged_out = " No other device was active; nothing needed a logout."
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.warning("Other-device logout deferred (%s)", type(error).__name__)
+            logged_out = (" Other-device logout could not be confirmed (" + type(error).__name__
+                          + "); open the Other devices report to verify.")
+        title = "PASSWORD SET DONE" if data.get("password_action") == "set" else "PASSWORD RESET DONE"
+        log.info("New 2FA password confirmed by Telegram; encrypted pending value cleared")
+        self._notice(
+            "PIN\n" + title + "\n" + account_identity(data) + "\n\n"
+            "Telegram confirmed the new 2FA password is ON." + logged_out + " "
+            "No recovery email was requested or changed. The saved copy was cleared after confirmation and is not included here. "
+            "This bot session was not logged out."
+        )
+
+    def _defer(self, error: Exception):
+        seconds = retry_seconds(error)
+        code = type(error).__name__[:80]
+        data = self.store.reload()
+        fields = {"next_attempt_at": self.now() + seconds, "last_error_code": code}
+        if data["phase"] == "applying":
+            fields["password_apply_status"] = "not_confirmed"
+        self.store.update(**fields)
+        log.warning("Recovery deferred (%s), no exception values logged", code)
+        self._notice(
+            public_error(error) + " State is preserved. "
+            + ("IMPORTANT: the old password is already removed; the new password is not yet confirmed. Check 2FA in the app. "
+               if data["phase"] in ("old_removed", "applying") else "")
+            + f"Next automatic attempt no earlier than {when(self.now() + seconds)}."
+        )
+
+    async def audit(self, adapter=None) -> tuple[str, str]:
+        """Passive real-time reconciliation with Telegram (read-only).
+
+        Detects and reports: a deadline Telegram changed (saved state is
+        reconciled), a reset cancelled outside this bot (owner informed once
+        per deadline), and 2FA unexpectedly OFF. Never starts a request and
+        never applies a password; the hourly tick keeps that authority.
+        """
+        async with self.lock:
+            data = self.store.reload()
+            if data["reset_status"] != "waiting":
+                return ("idle", "No saved job to monitor.")
+            adapter = adapter or await self.sessions.ensure()
+            info = await asyncio.wait_for(adapter.info(), timeout=40)
+            now = self.now()
+            lines = []
+            if info.pending_reset_date:
+                if int(info.pending_reset_date) != int(data.get("reset_until_date") or 0):
+                    self._waiting(int(info.pending_reset_date), existing=True)
+                    kind = "changed"
+                    lines.append("Telegram's deadline CHANGED to " + when(info.pending_reset_date)
+                                 + " (saved state updated). Remaining: "
+                                 + remaining(info.pending_reset_date, now) + ".")
+                else:
+                    kind = "ok"
+                    lines.append("Reset is ACTIVE at Telegram and matches the saved state. Deadline: "
+                                 + when(info.pending_reset_date) + " (remaining "
+                                 + remaining(info.pending_reset_date, now) + ").")
+            elif data.get("phase") == "cooldown":
+                kind = "ok"
+                lines.append("Eligibility cooldown is ON (Telegram decides). Next permitted request: "
+                             + when(int(data.get("retry_at") or 0)) + ".")
+            elif not info.has_password:
+                kind = "off"
+                lines.append("IMPORTANT: 2FA is currently OFF at Telegram — the old password was removed and "
+                             "the new one is not applied yet. The saved job applies it at the next automatic check.")
+            elif data.get("phase") == "waiting":
+                deadline = int(data.get("reset_until_date") or 0)
+                kind = "cancelled"
+                if int(data.get("cancel_detected_for") or 0) != deadline:
+                    self.store.update(cancel_detected_for=deadline)
+                    self._notice(
+                        "RESET WAS STOPPED (daily monitor)\n" + account_identity(self.store.reload()) + "\n\n"
+                        "Telegram reports NO active reset while 2FA is still ON: someone cancelled it outside this bot. "
+                        "The saved job remains; at its saved deadline the hourly check starts a new official request "
+                        "unless you /cancel first. No waiting period is skipped. No password is included. "
+                        "This bot session was not logged out.")
+                lines.append("Reset request NOT found at Telegram (2FA still ON) — it was cancelled outside "
+                             "this bot. The owner has been informed.")
+            else:
+                kind = "ok"
+                lines.append("A confirmed operation is being reconciled with Telegram; no deadline is guessed.")
+            lines.append("2FA password: " + ("ON" if info.has_password else "OFF") + ".")
+            return (kind, "\n".join(lines))
+
+    async def tick(self, manual: bool = False) -> str:
+        """Run on startup, hourly, and on /check. Never execute before server time."""
+        async with self.lock:
+            data = self.store.reload()
+            if data["reset_status"] != "waiting":
+                return self.summary()
+            # Manual checks also respect rate limits and server-controlled dates.
+            if data["next_attempt_at"] and self.now() < int(data["next_attempt_at"]):
+                return self.summary()
+            try:
+                if not data["registered"] or not int(data.get("account_user_id") or 0):
+                    raise SafeError("This account is not phone-verified. Automatic work is paused; use /verify for this profile.")
+                if data.get("pending_new_password"):
+                    self.vault.open(data["pending_new_password"])  # Fail closed before any account change.
+                adapter = await self.sessions.ensure()
+                if data["phase"] in ("old_removed", "applying"):
+                    await self._apply(adapter)
+                    return self.summary()
+                info = await asyncio.wait_for(adapter.info(), timeout=40)
+                if not info.has_password:
+                    if not data.get("pending_new_password"):
+                        self._finish_raw_removal()  # The removal-only job is already complete.
+                        return self.summary()
+                    self.store.update(phase="old_removed")
+                    await self._apply(adapter)
+                elif info.pending_reset_date and info.pending_reset_date > self.now():
+                    if info.pending_reset_date != data["reset_until_date"]:
+                        self._waiting(int(info.pending_reset_date), existing=True)
+                elif data["phase"] == "waiting" and not info.pending_reset_date:
+                    # Someone cancelled it outside this bot. The owner's rule
+                    # (v2.30): a cancelled reset is NEVER requested again
+                    # automatically — the saved job simply closes and the owner
+                    # is informed once. Restarting is always a manual decision.
+                    self.store.update(
+                        reset_status="cancelled", phase="cancelled", wait_kind="",
+                        reset_until_date=0, reset_started_at=0, retry_at=0,
+                        next_attempt_at=0, password_apply_status="not_started",
+                        pending_new_password="", pending_hint="", last_error_code="",
+                    )
+                    self._notice(
+                        "RESET WAS STOPPED\n" + account_identity(self.store.reload()) + "\n\n"
+                        "Telegram reports no active reset while 2FA is still ON — the reset "
+                        "was stopped outside this bot. The saved job is now closed. "
+                        "This reset will NOT be requested again automatically; start it "
+                        "yourself if you want it. No password is included. This bot session was not logged out."
+                    )
+                else:
+                    self._notice("Telegram's saved deadline is due. Checking the official reset request now; no waiting period is skipped.")
+                    await self._request(adapter)
+            except Exception as error:
+                self._defer(error)
+            return self.summary()
+
+    async def cancel(self) -> str:
+        async with self.lock:
+            data = self.store.reload()
+            if not data["registered"] or not int(data.get("account_user_id") or 0):
+                raise SafeError("Verify this account with /verify before cancelling a Telegram reset.")
+            adapter = await self.sessions.ensure()
+            info = await asyncio.wait_for(adapter.info(), timeout=40)
+            if info.pending_reset_date:
+                try:
+                    declined = await asyncio.wait_for(adapter.decline(), timeout=40)
+                    if declined is False:
+                        raise SafeError("Telegram did not confirm server cancellation.")
+                except Exception as error:
+                    # Never claim server cancellation if it actually failed.
+                    raise SafeError(public_error(error) + " Cancellation was NOT confirmed; the saved job remains active.") from None
+            self.store.update(
+                reset_status="cancelled", phase="cancelled", reset_until_date=0,
+                reset_started_at=0, retry_at=0, next_attempt_at=0, wait_kind="",
+                pending_new_password="", pending_hint="", password_apply_status="not_started", last_error_code="",
+            )
+            log.info("Owner cancelled local recovery work; any active Telegram reset was declined")
+            if not info.has_password:
+                return "Automatic work cancelled and pending password cleared. IMPORTANT: 2FA is currently OFF; set it in Telegram or use /setpassword. An already-removed password cannot be restored by cancellation."
+            return "Cancellation confirmed. Saved automatic work and pending password were cleared. Cancelling may cause a Telegram cooldown before another reset."
+
+    async def spamcheck(self) -> str:
+        async with self.lock:
+            if not self.store.data["registered"] or not int(self.store.data.get("account_user_id") or 0):
+                raise SafeError("Verify the selected account with /verify before contacting @SpamBot.")
+            now = self.now()
+            if now - int(self.store.data["last_spamcheck_at"] or 0) < 60:
+                raise SafeError("Wait at least 60 seconds between /spamcheck requests.")
+            adapter = await self.sessions.ensure()
+            self.store.update(last_spamcheck_at=now)
+            log.info("Owner requested a single /start message to official @SpamBot")
+            result = await asyncio.wait_for(adapter.spamcheck(), timeout=45)
+            try:
+                cleaned = await asyncio.wait_for(adapter.clear_spambot_chat(), timeout=90)
+                result += ("\n\nSpamBot chat fully cleared: " + str(cleaned)
+                           + " messages deleted — nothing is left in @SpamBot.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning("SpamBot chat cleanup deferred (%s)", type(error).__name__)
+            return result

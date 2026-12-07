@@ -1,0 +1,8 @@
+# Tested together on Python 3.12 and 3.13. Python 3.12 is recommended.
+python-telegram-bot==22.8
+Telethon==1.46.0
+Pyrogram==2.0.106
+TgCrypto==1.2.5
+Pillow==13.0.0
+cryptography==50.0.2
+paramiko==3.5.1
