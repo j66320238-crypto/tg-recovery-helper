@@ -46,5 +46,23 @@ class IoHelperTests(unittest.TestCase):
             asyncio.run(run())
 
 
+class DedupeTests(unittest.TestCase):
+    def test_duplicate_warning_suppressed_within_window(self):
+        import logging
+
+        import bot
+        f = bot._DedupeFilter()
+        rec = logging.LogRecord(
+            "login_guard", logging.WARNING, "p", 1,
+            "Protection check deferred (%s); no identifiers or exception values logged",
+            ("SafeError",), None)
+        self.assertTrue(f.filter(rec))
+        self.assertFalse(f.filter(rec))  # same logger + template inside the window
+        other = logging.LogRecord("otp_forward", logging.WARNING, "p", 1, "other %s", ("X",), None)
+        self.assertTrue(f.filter(other))
+        info_rec = logging.LogRecord("any", logging.INFO, "p", 1, "same message", None, None)
+        self.assertTrue(f.filter(info_rec))  # INFO never suppressed
+
+
 if __name__ == "__main__":
     unittest.main()

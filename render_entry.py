@@ -1,7 +1,16 @@
-"""Render Web Service entrypoint: binds $PORT, bootstraps state once, and runs bot.py."""
+"""Render Web Service entrypoint: binds $PORT, bootstraps state once, and runs bot.py.
+
+v2.45b additions:
+- GET / serves a public status dashboard (account cards, reset countdowns,
+  forward counts) that NEVER shows phone numbers or other private digits.
+- A stamp-watchdog thread restarts the service when the forwarder supervisor
+  goes quiet (the post-cutover wedge), so one stuck boot can never stall
+  forwards for more than ~10 minutes.
+"""
 from __future__ import annotations
 
 import hmac
+import html
 import io
 import json
 import os
@@ -11,6 +20,7 @@ import sys
 import tarfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -18,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 CODE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ["BOT_DATA_DIR"]).resolve() if os.environ.get("BOT_DATA_DIR") else CODE_DIR
 ROOT = DATA_DIR
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def _sync_code_to_data_dir() -> None:
@@ -103,6 +114,147 @@ def _file_age(path: Path) -> int | None:
         return None
 
 
+def _stamp_watchdog(proc: "subprocess.Popen", root: Path, threshold: int = 600, interval: int = 20) -> None:
+    """Restart the whole service when the forwarder stamp goes stale.
+
+    The health server runs in a separate thread, so a wedged bot used to look
+    alive forever. Here: child dead -> exit (Render restarts); forwarder stamp
+    older than ~10 minutes -> kill + exit (Render restarts fresh)."""
+    stamp = root / ".otp_heartbeat"
+    while True:
+        time.sleep(interval)
+        try:
+            if proc.poll() is not None:
+                print("[render_entry] bot process exited — asking Render to restart", flush=True)
+                os._exit(0)
+            age = _file_age(stamp)
+            if age is not None and age > threshold:
+                print(f"[render_entry] forwarder stamp stale {age}s — restarting service", flush=True)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                time.sleep(2)
+                os._exit(0)
+        except Exception as error:  # never let the watchdog itself die
+            print(f"[render_entry] watchdog hiccup: {type(error).__name__}", flush=True)
+
+
+def _fmt_countdown(until: int, now: float) -> str:
+    rem = int(until - now)
+    if rem <= 0:
+        return "ab"
+    d, r = divmod(rem, 86400)
+    h, r2 = divmod(r, 3600)
+    m = r2 // 60
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m"
+
+
+def _esc(text: str) -> str:
+    return html.escape(str(text), quote=True)
+
+
+def _dashboard_html() -> str:
+    """Public overview. Only labels, chips, countdowns and counters —
+    never phone numbers, usernames, emails or message IDs."""
+    now = time.time()
+    updated = datetime.now(IST).strftime("%d %b %H:%M:%S IST")
+    ctrl: dict = {}
+    try:
+        ctrl = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+
+    cards = []
+    for key in ctrl.get("profiles") or []:
+        try:
+            d = json.loads((ROOT / "accounts" / str(key) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        label = str(d.get("label") or str(key)[:8])
+        st = d.get("otp_forward_state") or {}
+        err = str(st.get("error") or "")
+        pending = len(st.get("pending") or [])
+        forwarded = int(st.get("forwarded") or 0)
+        until = int(d.get("reset_until_date") or 0)
+        status = str(d.get("reset_status") or "")
+
+        if status == "waiting" and until > now:
+            reset_line = f"Reset: {_esc(_fmt_countdown(until, now))} baaki"
+            reset_chip = ("amber", "RESET RUNNING")
+        elif status == "done":
+            reset_line = "Reset: ho chuka ✓"
+            reset_chip = ("green", "SAFE")
+        else:
+            reset_line = "Reset: —"
+            reset_chip = ("gray", "IDLE")
+
+        if not err:
+            state_chip = ("green", "CHALU ✓")
+        elif err == "SafeError":
+            state_chip = ("amber", "SAFE-WAIT")
+        else:
+            state_chip = ("red", "DHYAAN: " + _esc(err))
+
+        queue_line = f"Queue: {pending} pending (safe)" if pending else "Queue: khaali"
+        cards.append(f"""
+      <div class="card">
+        <div class="top"><span class="name">{_esc(label)}</span>
+          <span class="chip {state_chip[0]}">{state_chip[1]}</span></div>
+        <div class="chiprow"><span class="chip {reset_chip[0]}">{reset_chip[1]}</span></div>
+        <div class="row">{reset_line}</div>
+        <div class="row">Forward kiye (total): {forwarded}</div>
+        <div class="row">{queue_line}</div>
+      </div>""")
+
+    body = "".join(cards) or "<p class='empty'>Data abhi load nahi hua — thodi der me dobara dekho.</p>"
+    return f"""<!doctype html>
+<html lang="hi"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Bot Status — Live</title>
+<style>
+  * {{ margin:0; padding:0; box-sizing:border-box; }}
+  body {{ font-family:-apple-system,'Segoe UI',Roboto,'Noto Sans',sans-serif;
+    background:linear-gradient(160deg,#0b1220 0%,#0f172a 55%,#132039 100%);
+    color:#e2e8f0; min-height:100vh; padding:32px 16px; }}
+  .wrap {{ max-width:1060px; margin:0 auto; }}
+  h1 {{ font-size:26px; letter-spacing:.4px; display:flex; align-items:center; gap:10px; }}
+  .sub {{ color:#94a3b8; font-size:13.5px; margin-top:6px; }}
+  .pulse {{ width:10px; height:10px; border-radius:50%; background:#22c55e;
+    box-shadow:0 0 0 0 rgba(34,197,94,.6); animation:p 1.6s infinite; }}
+  @keyframes p {{ 70% {{ box-shadow:0 0 0 12px rgba(34,197,94,0); }} 100% {{ box-shadow:0 0 0 0 rgba(34,197,94,0); }} }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:14px; margin-top:26px; }}
+  .card {{ background:#1e293b; border:1px solid #273449; border-radius:14px; padding:16px 16px 14px;
+    transition:transform .15s ease; }}
+  .card:hover {{ transform:translateY(-2px); border-color:#3b82f6; }}
+  .top {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
+  .name {{ font-weight:700; font-size:15.5px; }}
+  .chiprow {{ margin-top:8px; }}
+  .chip {{ display:inline-block; font-size:10.5px; font-weight:700; letter-spacing:.5px;
+    padding:3px 9px; border-radius:999px; text-transform:uppercase; }}
+  .chip.green {{ background:rgba(34,197,94,.14); color:#4ade80; }}
+  .chip.amber {{ background:rgba(245,158,11,.14); color:#fbbf24; }}
+  .chip.red {{ background:rgba(239,68,68,.16); color:#f87171; }}
+  .chip.gray {{ background:rgba(148,163,184,.14); color:#cbd5e1; }}
+  .row {{ color:#a9b7cc; font-size:13px; margin-top:8px; }}
+  .empty {{ color:#94a3b8; margin-top:30px; }}
+  footer {{ margin-top:34px; color:#64748b; font-size:12px; text-align:center; }}
+  .live {{ color:#4ade80; }}
+</style></head>
+<body><div class="wrap">
+  <h1><span class="pulse"></span> Bot Status</h1>
+  <div class="sub">Live dashboard — har 30 second me apne aap update hota hai · phone numbers kabhi nahi dikhte</div>
+  <div class="grid">{body}</div>
+  <footer>Updated: <span class="live">{_esc(updated)}</span> · Hosted on Render · 24×7</footer>
+</div></body></html>"""
+
+
 def _safe_status_payload() -> dict:
     payload: dict = {
         "ok": True,
@@ -150,14 +302,26 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, page: str) -> None:
+        body = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):  # noqa: N802
         parsed = urlparse(self.path)
-        if parsed.path in ("/", "/health", "/healthz"):
+        if parsed.path in ("/health", "/healthz"):
             self._send_json(200, {
                 "ok": True,
                 "heartbeat_age_s": _file_age(ROOT / ".heartbeat"),
                 "otp_heartbeat_age_s": _file_age(ROOT / ".otp_heartbeat"),
             })
+            return
+        if parsed.path in ("/", "/dashboard", "/status.html"):
+            self._send_html(_dashboard_html())
             return
         if parsed.path == "/api/status":
             expected = os.environ.get("RENDER_STATUS_KEY", "").strip()
@@ -186,8 +350,9 @@ def main() -> int:
     # Clean stale lock/heartbeats before starting bot.py.
     for stale in ("bot.lock", ".host_standby", ".shutdown_requested"):
         (DATA_DIR / stale).unlink(missing_ok=True)
-    proc = subprocess.run([sys.executable, "-u", str(DATA_DIR / "bot.py")], cwd=str(DATA_DIR))
-    return proc.returncode
+    proc = subprocess.Popen([sys.executable, "-u", str(DATA_DIR / "bot.py")], cwd=str(DATA_DIR))
+    threading.Thread(target=_stamp_watchdog, args=(proc, DATA_DIR), daemon=True).start()
+    return proc.wait()
 
 
 if __name__ == "__main__":

@@ -2303,6 +2303,28 @@ def _log_handler(root: Path | None = None) -> logging.Handler:
                                maxBytes=50 * 1024 * 1024, backupCount=2, encoding="utf-8")
 
 
+class _DedupeFilter(logging.Filter):
+    """v2.45: identical warnings (same logger + same message template) used to
+    repeat every cycle while a session stays terminated ("… deferred
+    (SafeError)"). The state handling is unchanged; only the repeat noise
+    inside a 120s window is suppressed so real changes stay visible."""
+
+    WINDOW = 120.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last: dict = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno < logging.WARNING:
+            return True
+        key = (record.name, record.levelno, record.msg)
+        now = time.monotonic()
+        last = self._last.get(key)
+        self._last[key] = now
+        return last is None or (now - last) >= self.WINDOW
+
+
 def main():
     parser = argparse.ArgumentParser(description="Owner-only multi-account official Telegram recovery helper")
     parser.add_argument("--setup", action="store_true", help="Private terminal configuration / token rotation")
@@ -2328,7 +2350,9 @@ def main():
     log_queue = queue.Queue()
     log_listener = QueueListener(log_queue, log_handler, respect_handler_level=False)
     log_listener.start()
-    logging.basicConfig(level=logging.INFO, handlers=[_RawQueueHandler(log_queue)])
+    queue_handler = _RawQueueHandler(log_queue)
+    queue_handler.addFilter(_DedupeFilter())
+    logging.basicConfig(level=logging.INFO, handlers=[queue_handler])
     logging.Formatter.converter = time.gmtime
     for name in ("httpx", "httpcore", "telegram", "telethon", "pyrogram"):
         logging.getLogger(name).setLevel(logging.WARNING)
