@@ -108,6 +108,32 @@ def _bootstrap_from_ssh() -> None:
             c2.close()
 
 
+def _lock_host_rotation() -> None:
+    """Kill the 48h auto-rotation when HOST_ROTATION_LOCK=1 (Render era).
+
+    host_worker would otherwise os._exit(0) this service and try to start the
+    bot on a retired alwaysdata host every 48 hours — a guaranteed outage.
+    The durable hosts.json keeps its hosts for manual ops; only the automatic
+    rotation flag is cleared, once per boot, on the persistent disk."""
+    if os.environ.get("HOST_ROTATION_LOCK", "").strip() != "1":
+        return
+    path = ROOT / "hosts.json"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        if cfg.get("auto_switch_enabled"):
+            cfg["auto_switch_enabled"] = False
+            fd, tmp = tempfile.mkstemp(prefix=".hosts-", suffix=".tmp", dir=path.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(cfg, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(tmp, path)
+            print("[render_entry] host rotation LOCKED (auto_switch_enabled=false)", flush=True)
+        else:
+            print("[render_entry] host rotation already locked", flush=True)
+    except (OSError, ValueError) as error:
+        print(f"[render_entry] rotation lock skipped ({type(error).__name__})", flush=True)
+
+
 def _prune_profiles() -> None:
     """Boot-time profile prune (PRUNE_PROFILES env, comma-separated).
 
@@ -417,6 +443,7 @@ def main() -> int:
     thread.start()
     _sync_code_to_data_dir()
     _bootstrap_from_ssh()
+    _lock_host_rotation()
     _prune_profiles()
     # Clean stale lock/heartbeats before starting bot.py.
     for stale in ("bot.lock", ".host_standby", ".shutdown_requested"):
