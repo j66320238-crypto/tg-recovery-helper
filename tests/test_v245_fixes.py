@@ -1,4 +1,5 @@
-"""v2.45 gates: bounded off-loop state I/O (_io) — the loop never waits on NFS."""
+"""v2.45 gates: bounded off-loop state I/O, warning dedupe, last_msg_at,
+runtime->durable session sync-back, and bounded Telegram RPCs (call_once)."""
 import asyncio
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from storage import SafeError  # noqa: E402
-from otp_forward import _io  # noqa: E402
+from otp_forward import _io, forward_state  # noqa: E402
 
 
 class IoHelperTests(unittest.TestCase):
@@ -47,6 +48,18 @@ class IoHelperTests(unittest.TestCase):
             asyncio.run(run())
 
 
+class ForwardStateFieldTests(unittest.TestCase):
+    def test_last_msg_at_is_allowed_and_numbered(self):
+        st = forward_state({"otp_forward_state": {"initialized": True, "last_msg_at": 123}})
+        self.assertEqual(st["last_msg_at"], 123)
+        st2 = forward_state({"otp_forward_state": {"initialized": True}})
+        self.assertEqual(st2["last_msg_at"], 0)
+
+    def test_unknown_state_key_still_rejected(self):
+        with self.assertRaises(SafeError):
+            forward_state({"otp_forward_state": {"initialized": True, "totally_unknown": 1}})
+
+
 class DedupeTests(unittest.TestCase):
     def test_duplicate_warning_suppressed_within_window(self):
         import logging
@@ -63,24 +76,6 @@ class DedupeTests(unittest.TestCase):
         self.assertTrue(f.filter(other))
         info_rec = logging.LogRecord("any", logging.INFO, "p", 1, "same message", None, None)
         self.assertTrue(f.filter(info_rec))  # INFO never suppressed
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-class ForwardStateFieldTests(unittest.TestCase):
-    def test_last_msg_at_is_allowed_and_numbered(self):
-        from otp_forward import forward_state
-        st = forward_state({"otp_forward_state": {"initialized": True, "last_msg_at": 123}})
-        self.assertEqual(st["last_msg_at"], 123)
-        st2 = forward_state({"otp_forward_state": {"initialized": True}})
-        self.assertEqual(st2["last_msg_at"], 0)
-
-    def test_unknown_state_key_still_rejected(self):
-        from otp_forward import forward_state
-        with self.assertRaises(SafeError):
-            forward_state({"otp_forward_state": {"initialized": True, "totally_unknown": 1}})
 
 
 class RuntimeSyncBackTests(unittest.TestCase):
@@ -140,3 +135,81 @@ class RuntimeSyncBackTests(unittest.TestCase):
         row = con.execute("select count(*) from t where k='b'").fetchone()
         con.close()
         self.assertEqual(row, (0,), "a just-created runtime copy must not churn the durable file")
+
+
+class CallOnceBoundedTests(unittest.TestCase):
+    def _owner(self, timeout=0.25):
+        import sessions
+
+        class Owner:
+            def __init__(self):
+                self._reconnecting = False
+                self.rpc_timeout = timeout
+                self.client = self
+                self.connect_calls = 0
+
+            async def connect(self):
+                self.connect_calls += 1
+                return True
+
+        return sessions, Owner()
+
+    def test_success_returns_value(self):
+        s, owner = self._owner()
+
+        async def mk():
+            return 1
+
+        self.assertEqual(asyncio.run(s.call_once(owner, mk)), 1)
+
+    def test_timeout_reconnects_and_retries_once(self):
+        s, owner = self._owner(timeout=0.25)
+        state = {"n": 0}
+
+        def mk():
+            state["n"] += 1
+
+            async def inner():
+                if state["n"] == 1:
+                    await asyncio.sleep(8)  # first attempt hangs (the wedge!)
+                return 42
+
+            return inner()
+
+        self.assertEqual(asyncio.run(s.call_once(owner, mk)), 42)
+        self.assertGreaterEqual(owner.client.connect_calls, 1)
+
+    def test_double_timeout_raises_safeerror_never_hangs(self):
+        s, owner = self._owner(timeout=0.2)
+
+        def mk():
+            async def inner():
+                await asyncio.sleep(8)
+
+            return inner()
+
+        async def run():
+            return await s.call_once(owner, mk)
+
+        with self.assertRaises(SafeError):
+            asyncio.run(run())
+
+    def test_connection_error_still_retries_once(self):
+        s, owner = self._owner()
+        state = {"n": 0}
+
+        def mk():
+            state["n"] += 1
+
+            async def inner():
+                if state["n"] == 1:
+                    raise ConnectionError("dropped")
+                return 7
+
+            return inner()
+
+        self.assertEqual(asyncio.run(s.call_once(owner, mk)), 7)
+
+
+if __name__ == "__main__":
+    unittest.main()

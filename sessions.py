@@ -52,19 +52,32 @@ async def reconnect_client(client):
     await client.connect()
 
 
+RPC_TIMEOUT = 45.0  # v2.45e: no Telegram request may ever await without a deadline.
+
+
 async def call_once(owner, func, *args, **kwargs):
-    """Run one request. On a dropped connection, reconnect once and retry that request."""
+    """Run one request with a hard deadline. v2.45e root-fix: the old version
+    awaited without a timeout, so one dead-silent connection (black-holed TCP
+    while the main loop stayed healthy) froze a whole account cycle — the
+    forwarder wedges seen on Render. Now: one bounded attempt, one bounded
+    reconnect, one bounded retry, then a clean SafeError the engine already
+    treats as an ordinary per-account error. A network hang can never freeze
+    a cycle again."""
+    timeout = float(getattr(owner, "rpc_timeout", RPC_TIMEOUT) or RPC_TIMEOUT)
     try:
-        return await func(*args, **kwargs)
-    except ConnectionError:
-        if getattr(owner, "_reconnecting", False):
-            raise
-        owner._reconnecting = True
-        try:
-            await reconnect_client(owner.client)
-            return await func(*args, **kwargs)
-        finally:
-            owner._reconnecting = False
+        return await asyncio.wait_for(func(*args, **kwargs), timeout)
+    except (asyncio.TimeoutError, ConnectionError):
+        pass  # fall through to the single bounded reconnect + retry
+    if getattr(owner, "_reconnecting", False):
+        raise SafeError("Telegram request failed") from None
+    owner._reconnecting = True
+    try:
+        await asyncio.wait_for(reconnect_client(owner.client), 20.0)
+        return await asyncio.wait_for(func(*args, **kwargs), timeout)
+    except (asyncio.TimeoutError, ConnectionError):
+        raise SafeError("Telegram request failed after reconnect") from None
+    finally:
+        owner._reconnecting = False
 
 
 @dataclass
