@@ -54,6 +54,17 @@ async def reconnect_client(client):
 
 RPC_TIMEOUT = 45.0  # v2.45e: no Telegram request may ever await without a deadline.
 
+_BOOT_TS = time.time()
+
+
+def boot_stagger_seconds(key, window: int = 90) -> int:
+    # v2.45g: after a boot every account reconnects from the host's current
+    # outbound IP. All of them switching IP inside the same second is a
+    # mass-login pattern Telegram's heuristics dislike (the migration window
+    # that coincided with Acc7/13's termination looked like that). A
+    # deterministic per-account delay spreads the reconnects over ~90s.
+    return int(hashlib.sha256(str(key).encode()).hexdigest()[:8], 16) % max(1, window)
+
 
 async def call_once(owner, func, *args, **kwargs):
     """Run one request with a hard deadline. v2.45e root-fix: the old version
@@ -1045,6 +1056,8 @@ class SessionManager:
                 raise SafeError("No single session is selected. Use /session to select or upload your own .session file.")
             name = choices[0]
             self.store.update(session_name=name)
+        if time.time() - _BOOT_TS < 480:
+            await asyncio.sleep(boot_stagger_seconds(self.store.root))
         source = await asyncio.to_thread(self.checked_path, name)
         preferred = data.get("library")
         order = [preferred] if preferred in ("telethon", "pyrogram") else ["telethon", "pyrogram"]

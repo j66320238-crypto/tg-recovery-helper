@@ -213,3 +213,18 @@ class CallOnceBoundedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BootStaggerTests(unittest.TestCase):
+    def test_stagger_is_deterministic_and_in_range(self):
+        import sessions
+        a = sessions.boot_stagger_seconds("/some/account-A")
+        b = sessions.boot_stagger_seconds("/some/account-B")
+        self.assertEqual(a, sessions.boot_stagger_seconds("/some/account-A"))
+        self.assertTrue(0 <= a < 90)
+        self.assertTrue(0 <= b < 90)
+
+    def test_stagger_spreads_accounts(self):
+        import sessions
+        vals = {sessions.boot_stagger_seconds(f"/acct-{i}") for i in range(40)}
+        self.assertGreater(len(vals), 20, "hashes should spread across the window")

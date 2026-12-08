@@ -163,6 +163,24 @@ def _prune_profiles() -> None:
         print(f"[render_entry] prune skipped ({type(error).__name__})", flush=True)
 
 
+_OUTBOUND_IP: str | None = None
+
+
+def _outbound_ip() -> str | None:
+    # Best-effort once-per-boot outbound-IP probe for the PRIVATE /api/status
+    # payload only. The public dashboard never shows IPs.
+    global _OUTBOUND_IP
+    if _OUTBOUND_IP:
+        return _OUTBOUND_IP
+    try:
+        import urllib.request
+        with urllib.request.urlopen("https://api.ipify.org", timeout=5) as resp:
+            _OUTBOUND_IP = resp.read().decode("utf-8", "replace").strip()[:45]
+    except Exception:
+        _OUTBOUND_IP = None
+    return _OUTBOUND_IP
+
+
 def _file_age(path: Path) -> int | None:
     try:
         return max(0, int(time.time() - path.stat().st_mtime))
@@ -357,6 +375,7 @@ def _safe_status_payload() -> dict:
         "host": "render",
         "heartbeat_age_s": _file_age(ROOT / ".heartbeat"),
         "otp_heartbeat_age_s": _file_age(ROOT / ".otp_heartbeat"),
+        "outbound_ip": _outbound_ip(),
         "accounts": [],
     }
     try:
@@ -445,6 +464,7 @@ def main() -> int:
     _bootstrap_from_ssh()
     _lock_host_rotation()
     _prune_profiles()
+    print(f"[render_entry] outbound IP: {_outbound_ip()}", flush=True)
     # Clean stale lock/heartbeats before starting bot.py.
     for stale in ("bot.lock", ".host_standby", ".shutdown_requested"):
         (DATA_DIR / stale).unlink(missing_ok=True)
