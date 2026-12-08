@@ -299,10 +299,12 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["error"], "PeerFloodError")
         self.assertEqual(state["flood_strikes"], 1)
         self.assertGreaterEqual(state["fwd_retry_at"] - self.now[0], 900)  # no hammering
-        # Polling keeps running during the pause (guard/security stay active)
-        # and clears the reported error without erasing the notified class.
+        # Polling keeps running during the pause (guard/security stay active).
+        # v2.45j: the reported error is NOT cleared while the queue is still
+        # paused behind it - a flood-limited account used to go silent on the
+        # dashboard while its codes sat in the queue.
         await self.forwarder.poll_account(self.a)
-        self.assertEqual(self.state()["error"], "")
+        self.assertEqual(self.state()["error"], "PeerFloodError")
         self.assertEqual(self.state()["error_notified"], "PeerFloodError")
         # A paused flush neither retries nor re-notifies.
         await self.forwarder.flush_account(self.a, self.app)
@@ -317,6 +319,14 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["flood_strikes"], 2)
         self.assertGreaterEqual(after["fwd_retry_at"] - self.now[0], 1800)
         self.assertEqual(after["pending"], [51])  # nothing lost while paused
+        # Once the pause is over and the queue really drains, the reason clears.
+        self.history.forward_error = None
+        self.now[0] = after["fwd_retry_at"] + 1
+        await self.forwarder.flush_account(self.a, self.app)
+        drained = self.state()
+        self.assertEqual(drained["pending"], [])
+        self.assertEqual(drained["forwarded"], 1)
+        self.assertEqual(drained["error"], "")
 
     async def test_second_message_ten_seconds_later_is_forwarded_too(self):
         await self.baseline()

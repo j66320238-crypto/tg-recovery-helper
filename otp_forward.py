@@ -176,7 +176,7 @@ class OtpForwarder:
                     # quiet daily retry instead of endless failing attempts.
                     strikes = min(number(state.get("flood_strikes", 0)) + 1, 24)
                     state["flood_strikes"] = strikes
-                    delay = min(900 * (2 ** (strikes - 1)), 86400)
+                    delay = self._flood_delay(strikes)
                 state["fwd_retry_at" if forward else "retry_at"] = now + delay
                 state["error"] = type(error).__name__[:80]
                 state["last_check"] = now
@@ -264,15 +264,13 @@ class OtpForwarder:
                             state["pending"] = merged
                         # A healthy read may clear a reported error, but the notified
                         # class stays: a still-failing flush must not re-notify every cycle.
-                        if state["error"] and state["error"] == state["error_notified"]:
-                            state["error"] = ""
+                        self._clear_reported_error(state, now)
                         state.update(cursor=max(state["cursor"], scan.get("high", 0)),
                                      scan={}, last_check=now, retry_at=0)
                         await _io(self._save, account, state)  # Cursor AND queue durable before delivery.
                         return bool(lock_on and new_ids)
                     scan["offset"] = min(e.message_id for e in events)
-                    if state["error"] and state["error"] == state["error_notified"]:
-                        state["error"] = ""
+                    self._clear_reported_error(state, now)
                     state.update(scan=scan, last_check=now, retry_at=0)
                     await _io(self._save, account, state)  # Restart resumes a long backlog page-by-page.
             except asyncio.CancelledError:
@@ -320,6 +318,27 @@ class OtpForwarder:
             except Exception:
                 continue
         return False
+
+    FLOOD_MAX_DELAY = 21600  # v2.45j: 6h cap (was 24h) - 4 quiet tries a day.
+
+    @classmethod
+    def _flood_delay(cls, strikes: int) -> int:
+        return min(900 * (2 ** (max(1, int(strikes)) - 1)), cls.FLOOD_MAX_DELAY)
+
+    @staticmethod
+    def _clear_reported_error(state, now) -> None:
+        """A healthy read may clear an already-reported error - but NEVER while
+        the forward queue is still paused behind it (v2.45j).
+
+        A flood-limited account used to go completely silent here: the error
+        was reported once, a later healthy poll wiped it, and the dashboard
+        showed a full queue with no reason at all while its codes sat there
+        for up to a day."""
+        if not (state["error"] and state["error"] == state["error_notified"]):
+            return
+        if state["pending"] and state["fwd_retry_at"] > now:
+            return
+        state["error"] = ""
 
     @staticmethod
     def _heal(state):

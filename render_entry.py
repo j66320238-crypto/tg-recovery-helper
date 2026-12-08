@@ -337,6 +337,13 @@ def _dashboard_html() -> str:
             state_chip = ("red", "DHYAAN: " + _esc(err))
 
         queue_line = f"{pending} pending (safe)" if pending else "khaali"
+        fwd_retry = int(st.get("fwd_retry_at") or 0)
+        if pending and fwd_retry > now:
+            # v2.45j: a paused queue must never look healthy. Shows the reason
+            # and the exact IST time of the next automatic retry.
+            till = datetime.fromtimestamp(fwd_retry, IST).strftime("%d %b %H:%M IST")
+            why = _esc(err) if err else "Telegram limit"
+            queue_line = f"{pending} pending — ⏸ {why} · auto-retry {till}"
         if last_msg > 0:
             last_msg_line = f"{_esc(_fmt_countdown(int(now), last_msg))} pehle aaya tha"
         else:
@@ -460,6 +467,11 @@ def _safe_status_payload() -> dict:
                 "fwd_error": str(st.get("error") or ""),
                 "fwd_pending": len(st.get("pending") or []),
                 "fwd_total": int(st.get("forwarded") or 0),
+                "fwd_retry_at": int(st.get("fwd_retry_at") or 0),
+                "fwd_paused": bool((st.get("pending") or []) and int(st.get("fwd_retry_at") or 0) > time.time()),
+                "flood_strikes": int(st.get("flood_strikes") or 0),
+                "fwd_dropped": int(st.get("dropped") or 0),
+                "fwd_last_check": int(st.get("last_check") or 0),
             })
     except (OSError, ValueError):
         pass
