@@ -132,7 +132,7 @@ class OtpForwarder:
     ON_LOGIN_TIMEOUT = 240  # v2.34: a stuck follow-up must not freeze this worker forever.
     POLL_BUDGET = 120  # One poll_account call can never hang longer than this.
     FLUSH_BUDGET = 180  # One flush_account call can never hang longer than this.
-    MAX_CYCLE_SECONDS = 360  # A per-account worker stuck this long is cancelled and respawned.
+    MAX_CYCLE_SECONDS = 900  # v2.45h: > worst legitimate cycle (POLL+FLUSH+ON_LOGIN = 540s).
     FWD_HB_EVERY = 6  # Supervisor passes (~30s) between forwarder-heartbeat touches.
     DEAD_SESSION_CLASSES = ("AuthKeyUnregisteredError", "SessionRevokedError",
                             "AuthKeyDuplicatedError", "AuthKeyUnregistered")
@@ -738,6 +738,13 @@ class OtpForwarder:
     async def _account_worker(self, key, app):
         while key in self.registry.keys():
             started = asyncio.get_running_loop().time()
+            # v2.45h: publish the CURRENT cycle start to the supervisor. The
+            # reaper used to age a worker from its spawn time, so every healthy
+            # forever-looping worker was cancelled every MAX_CYCLE_SECONDS and
+            # the supervisor then died on the cancelled task (see below).
+            times = getattr(self, "_cycle_times", None)
+            if times is not None:
+                times[key] = started
             account = None
             try:
                 account = self.registry.get(key)
@@ -817,6 +824,7 @@ class OtpForwarder:
     async def worker(self, app):
         tasks = {}
         spawn_times = {}
+        self._cycle_times = spawn_times  # v2.45h: workers publish each cycle start here
         hb_passes = 0
         try:
             while True:
@@ -840,8 +848,15 @@ class OtpForwarder:
                     self._reap_stuck(tasks, spawn_times)
                     for key in keys:
                         if key not in tasks or tasks[key].done():
-                            if key in tasks:
-                                tasks[key].exception()  # Retrieve an isolated failure, never its text.
+                            if key in tasks and not tasks[key].cancelled():
+                                # v2.45h: .exception() on a CANCELLED task raises
+                                # CancelledError (BaseException) — it escaped both
+                                # except-clauses and killed this supervisor in
+                                # silence: forwarding stopped with no error at all.
+                                try:
+                                    tasks[key].exception()  # Retrieve an isolated failure, never its text.
+                                except BaseException:
+                                    pass
                             spawn_times[key] = asyncio.get_running_loop().time()
                             tasks[key] = asyncio.create_task(self._account_worker(key, app),
                                                              name="otp-forward-account")

@@ -228,3 +228,65 @@ class BootStaggerTests(unittest.TestCase):
         import sessions
         vals = {sessions.boot_stagger_seconds(f"/acct-{i}") for i in range(40)}
         self.assertGreater(len(vals), 20, "hashes should spread across the window")
+
+
+class SupervisorSurvivalTests(unittest.IsolatedAsyncioTestCase):
+    """v2.45h: the forwarder supervisor must never die on a reaped worker,
+    and the reaper must age a worker from its CURRENT cycle, not its spawn."""
+
+    def _forwarder(self):
+        import otp_forward
+        fw = object.__new__(otp_forward.OtpForwarder)
+        fw.registry = {"a": object()}
+        fw.clock = lambda: 0
+        return fw
+
+    async def test_reaper_ages_from_current_cycle(self):
+        fw = self._forwarder()
+        fw.MAX_CYCLE_SECONDS = 900
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(asyncio.sleep(30))
+        try:
+            times = {"a": loop.time()}          # cycle started just now
+            fw._reap_stuck({"a": task}, times)
+            self.assertEqual(task.cancelling(), 0, "healthy current cycle must not be reaped")
+            times["a"] = loop.time() - 1000      # genuinely stuck cycle (cancel window)
+            fw._reap_stuck({"a": task}, times)
+            self.assertGreater(task.cancelling(), 0, "stuck cycle must be cancelled")
+        finally:
+            task.cancel()
+
+    async def test_supervisor_survives_reaped_worker(self):
+        import otp_forward
+        fw = self._forwarder()
+        fw.MAX_CYCLE_SECONDS = 0.02
+        fw.FWD_HB_EVERY = 1
+
+        class _Ctl:
+            root = None
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            _Ctl.root = __import__("pathlib").Path(tmp)
+            fw.controller = _Ctl()
+
+            async def fake_worker(key, app):
+                while True:
+                    times = getattr(fw, "_cycle_times", None)
+                    if times is not None:
+                        times[key] = asyncio.get_running_loop().time()
+                    await asyncio.sleep(0.01)
+
+            fw._account_worker = fake_worker
+            old = otp_forward.DISCOVERY_INTERVAL
+            otp_forward.DISCOVERY_INTERVAL = 0.01
+            try:
+                sup = asyncio.create_task(fw.worker(None))
+                await asyncio.sleep(0.6)
+                self.assertFalse(sup.done(), "supervisor must survive cancelled workers")
+                self.assertTrue((_Ctl.root / ".otp_heartbeat").exists(), "stamp must keep being written")
+                sup.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await sup
+            finally:
+                otp_forward.DISCOVERY_INTERVAL = old

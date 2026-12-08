@@ -55,6 +55,8 @@ async def reconnect_client(client):
 RPC_TIMEOUT = 45.0  # v2.45e: no Telegram request may ever await without a deadline.
 
 _BOOT_TS = time.time()
+_STAGGER_DONE = set()  # v2.45h: each account waits at most ONCE per boot
+_STAGGER_BUDGET_UNTIL = _BOOT_TS + 120  # and never past 2 minutes after boot
 
 
 def boot_stagger_seconds(key, window: int = 90) -> int:
@@ -1056,8 +1058,13 @@ class SessionManager:
                 raise SafeError("No single session is selected. Use /session to select or upload your own .session file.")
             name = choices[0]
             self.store.update(session_name=name)
-        if time.time() - _BOOT_TS < 480:
-            await asyncio.sleep(boot_stagger_seconds(self.store.root))
+        # v2.45h: one-shot per account + global 120s budget. The first version
+        # slept on EVERY ensure() for 8 minutes, which stretched startup and
+        # made the stamp-watchdog kill the service before the first stamp.
+        _key = str(self.store.root)
+        if time.time() < _STAGGER_BUDGET_UNTIL and _key not in _STAGGER_DONE:
+            _STAGGER_DONE.add(_key)
+            await asyncio.sleep(boot_stagger_seconds(self.store.root, 60))
         source = await asyncio.to_thread(self.checked_path, name)
         preferred = data.get("library")
         order = [preferred] if preferred in ("telethon", "pyrogram") else ["telethon", "pyrogram"]

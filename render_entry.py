@@ -181,6 +181,21 @@ def _outbound_ip() -> str | None:
     return _OUTBOUND_IP
 
 
+def _log_tail(root: Path, lines: int = 40) -> list:
+    # Last lines of the newest bot log, digits redacted. PRIVATE /api/status only.
+    import re
+    try:
+        candidates = list(root.glob("*.log")) + list(root.glob("logs/*.log"))
+        if not candidates:
+            return []
+        newest = max(candidates, key=lambda p: p.stat().st_mtime)
+        with open(newest, "r", encoding="utf-8", errors="replace") as handle:
+            tail = handle.readlines()[-lines:]
+        return [re.sub(r"\d{4,}", "****", ln.rstrip())[:300] for ln in tail]
+    except Exception:
+        return []
+
+
 def _file_age(path: Path) -> int | None:
     try:
         return max(0, int(time.time() - path.stat().st_mtime))
@@ -188,13 +203,15 @@ def _file_age(path: Path) -> int | None:
         return None
 
 
-def _stamp_watchdog(proc: "subprocess.Popen", root: Path, threshold: int = 600, interval: int = 20) -> None:
+def _stamp_watchdog(proc: "subprocess.Popen", root: Path, threshold: int = 600, interval: int = 20,
+                    grace: int = 420) -> None:
     """Restart the whole service when the forwarder stamp goes stale.
 
     The health server runs in a separate thread, so a wedged bot used to look
     alive forever. Here: child dead -> exit (Render restarts); forwarder stamp
     older than ~10 minutes -> kill + exit (Render restarts fresh)."""
     stamp = root / ".otp_heartbeat"
+    started = time.time()
     while True:
         time.sleep(interval)
         try:
@@ -202,6 +219,12 @@ def _stamp_watchdog(proc: "subprocess.Popen", root: Path, threshold: int = 600, 
                 print("[render_entry] bot process exited — asking Render to restart", flush=True)
                 os._exit(0)
             age = _file_age(stamp)
+            if time.time() - started < grace:
+                # v2.45h: boot grace. The stamp on disk belongs to the PREVIOUS
+                # life; a slow startup must get the chance to write a fresh one.
+                # Without this the watchdog killed the bot 20s after every boot
+                # and the service crash-looped forever.
+                continue
             if age is not None and age > threshold:
                 print(f"[render_entry] forwarder stamp stale {age}s — restarting service", flush=True)
                 try:
@@ -376,6 +399,7 @@ def _safe_status_payload() -> dict:
         "heartbeat_age_s": _file_age(ROOT / ".heartbeat"),
         "otp_heartbeat_age_s": _file_age(ROOT / ".otp_heartbeat"),
         "outbound_ip": _outbound_ip(),
+        "bot_log_tail": _log_tail(ROOT),
         "accounts": [],
     }
     try:
