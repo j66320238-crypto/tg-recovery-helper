@@ -320,6 +320,12 @@ def _dashboard_html() -> str:
         last_msg = int(st.get("last_msg_at") or 0)
         hold = bool(st.get("spam_hold"))
         hold_since = int(st.get("spam_since") or 0)
+        # v2.45l: service messages Telegram sent in a format this app cannot
+        # decode. They are kept in place - never forwarded, never deleted.
+        unreadable = len(st.get("unreadable") or [])
+        unreadable_line = (
+            f'<div class="row">🧩 Unreadable: {unreadable} service msg — rakhi hui, '
+            f'forward nahi, delete nahi</div>' if unreadable else "")
 
         if status == "waiting" and until > now:
             reset_line = f"Reset: {_esc(_fmt_countdown(until, now))} baaki"
@@ -380,6 +386,7 @@ def _dashboard_html() -> str:
         <div class="row">📱 Devices (baaki): {dev_line}</div>
         <div class="row">➡️ Forward kiye (total): {forwarded}</div>
         <div class="row">📋 Queue: {queue_line}</div>
+        {unreadable_line}
       </div>""")
 
     body = "".join(cards) or "<p class='empty'>Data abhi load nahi hua — thodi der me dobara dekho.</p>"
@@ -482,6 +489,7 @@ def _safe_status_payload() -> dict:
                 "flood_strikes": int(st.get("flood_strikes") or 0),
                 "fwd_dropped": int(st.get("dropped") or 0),
                 "fwd_last_check": int(st.get("last_check") or 0),
+                "fwd_unreadable": len(st.get("unreadable") or []),
                 "spam_hold": bool(st.get("spam_hold") or False),
                 "spam_since": int(st.get("spam_since") or 0),
                 "spam_reason": str(st.get("spam_reason") or ""),

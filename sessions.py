@@ -412,6 +412,41 @@ class TelethonAdapter:
                              bool(getattr(m, "out", False))) for m in messages
                 if int(getattr(m, "chat_id", SERVICE_USER_ID) or 0) == SERVICE_USER_ID]
 
+    async def top_service_message_id(self) -> int:
+        """v2.45l: newest message ID in the official-service chat WITHOUT
+        reading any message body (messages.getPeerDialogs carries only the
+        dialog row). Read-only; only used to bound a recovery read."""
+        from telethon import functions
+        from telethon.tl.types import InputDialogPeer, InputPeerUser
+        result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
+            peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
+        dialogs = getattr(result, "dialogs", None) or []
+        return max((int(getattr(d, "top_message", 0) or 0) for d in dialogs), default=0)
+
+    async def service_message_by_id(self, message_id: int) -> ServiceEvent | None:
+        """v2.45l: ONE official-service message by ID, or None when it does
+        not exist. Read-only. Lets the forwarder keep working when a single
+        message carries an object this Telethon build cannot decode."""
+        ids = [int(message_id)]
+        try:
+            messages = await call_once(self, self.client.get_messages, SERVICE_USER_ID, ids=ids)
+        except ValueError:
+            from telethon.tl.types import InputPeerUser
+            messages = await call_once(
+                self, self.client.get_messages, InputPeerUser(SERVICE_USER_ID, 0), ids=ids)
+        found = messages if isinstance(messages, (list, tuple)) else [messages]
+        for m in found:
+            if m is None or type(m).__name__ == "MessageEmpty":
+                continue
+            if int(getattr(m, "id", 0) or 0) != ids[0]:
+                continue
+            if int(getattr(m, "chat_id", SERVICE_USER_ID) or 0) != SERVICE_USER_ID:
+                continue
+            return ServiceEvent(int(m.id), timestamp(m.date),
+                                classify_service_text(getattr(m, "message", None)),
+                                bool(getattr(m, "out", False)))
+        return None
+
     async def forward_service_messages(self, target: str, message_ids: list[int]) -> list[int]:
         """Forward official-service messages; returns the TARGET-side message IDs in order."""
         ids = [int(i) for i in message_ids]

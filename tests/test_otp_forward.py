@@ -41,6 +41,15 @@ class PeerFloodError(Exception):
         super().__init__(reason)
 
 
+class TypeNotFoundError(Exception):
+    """Like telethon's TypeNotFoundError: Telegram sent an object this build
+    cannot decode. Carries ONLY the 4-byte type ID, never message content."""
+
+    def __init__(self, constructor_id=0x1234ABCD):
+        super().__init__("unknown type")
+        self.invalid_constructor_id = constructor_id
+
+
 class History:
     def __init__(self, events=()):
         self.events = list(events)
@@ -62,6 +71,37 @@ class History:
             raise MessageIdInvalidError("gone")
         self.forwarded.append((target, list(message_ids)))
         return [900000 + int(m) for m in message_ids]
+
+
+class ProbeHistory(History):
+    """Adapter whose paged read fails while one message is undecodable."""
+
+    def __init__(self, events=(), poison=()):
+        super().__init__(events)
+        self.poison = set(poison)
+        self.paged_calls = 0
+        self.probed = []
+        self.top = None
+        self.probe_error = None
+
+    async def service_messages(self, offset_id=0, limit=50):
+        self.paged_calls += 1
+        if self.poison:
+            raise TypeNotFoundError()
+        return await super().service_messages(offset_id, limit)
+
+    async def top_service_message_id(self):
+        if self.top is not None:
+            return self.top
+        return max((e.message_id for e in self.events), default=0)
+
+    async def service_message_by_id(self, mid):
+        self.probed.append(mid)
+        if self.probe_error:
+            raise self.probe_error
+        if mid in self.poison:
+            raise TypeNotFoundError()
+        return next((e for e in self.events if e.message_id == mid), None)
 
 
 class ForwardTests(unittest.IsolatedAsyncioTestCase):
@@ -118,7 +158,9 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         for bad in ({"cursor": "1"}, {"pending": ["abc"]}, {"error": "flood: 983761"},
                     {"forwarded": -1}, {"pending": [0]}, {"fwd_retry_at": "soon"},
                     {"flood_strikes": -1}, {"spam_hold": "yes"}, {"spam_reminded": 1},
-                    {"spam_since": "x"}, {"spam_reason": "flood: 12"}):
+                    {"spam_since": "x"}, {"spam_reason": "flood: 12"},
+                    {"unreadable": ["x"]}, {"unreadable": list(range(60))},
+                    {"unreadable_notified": "yes"}, {"unreadable_since": "x"}):
             with self.subTest(bad=bad), self.assertRaises(SafeError):
                 forward_state({STATE_KEY: bad})
 
@@ -439,7 +481,140 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         await self.forwarder.flush_account(self.a, self.app)
         self.assertEqual(self.history.forwarded, [])
 
+    # ---- v2.45l: one undecodable service message must never pause the account ----
+
+    def use_probe(self, events, poison=()):
+        probe = ProbeHistory(events, poison)
+        self.a.sessions.ensure.return_value = probe
+        return probe
+
+    async def test_undecodable_message_never_pauses_the_account(self):
+        await self.baseline()  # cursor = 50
+        probe = self.use_probe(
+            list(self.history.events) + [ServiceEvent(51, self.now[0], "otp", False),
+                                         ServiceEvent(52, self.now[0], "otp", False)],
+            poison={52})
+        await self.forwarder.poll_account(self.a)
+        st = self.state()
+        self.assertEqual(st["pending"], [51])      # the readable one is queued
+        self.assertEqual(st["unreadable"], [52])    # the other is kept, not guessed
+        self.assertEqual(st["cursor"], 52)
+        self.assertEqual(st["error"], "")
+        self.assertEqual(probe.probed, [51, 52])
+        # Next poll: the paged read that would fail again is never attempted.
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(probe.paged_calls, 1)
+        self.assertEqual(self.state()["pending"], [51])
+        # Delivery: only the readable message goes out; the owner is told once.
+        await self.forwarder.flush_account(self.a, self.app)
+        if self.forwarder._delete_tasks:
+            await asyncio.gather(*list(self.forwarder._delete_tasks), return_exceptions=True)
+        self.assertEqual(probe.forwarded, [("@tgidsel", [51])])
+        notice = self.app.bot.send_message.await_args.args[1]
+        self.assertIn("cannot read yet", notice)
+        self.assertIn("52", notice)
+        self.assertNotIn(SENTINEL, notice)
+        self.assertEqual(self.state()["unreadable_notified"], [52])
+        self.app.bot.send_message.reset_mock()
+        await self.forwarder.flush_account(self.a, self.app)
+        self.app.bot.send_message.assert_not_awaited()
+
+    async def test_undecodable_message_is_never_deleted_by_the_sweep(self):
+        await self.baseline()
+        probe = self.use_probe(list(self.history.events), poison={50})
+        probe.top = 50  # newest is the undecodable one, nothing new arrived
+        deleted = AsyncMock()
+        probe.delete_service_messages = deleted
+        probe.mute_service_chat = AsyncMock()
+        probe.archive_service_chat = AsyncMock()
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["unreadable"], [50])
+        self.assertEqual(self.state()["error"], "")
+        await self.forwarder._sweep_service_chat(self.a)
+        deleted.assert_not_awaited()
+        probe.mute_service_chat.assert_not_awaited()
+
+    async def test_unknown_object_outside_a_message_still_defers(self):
+        await self.baseline()
+        probe = self.use_probe(list(self.history.events) + [ServiceEvent(51, self.now[0], "otp", False)])
+        probe.poison = {51}          # the paged read fails ...
+        probe.probe_error = None
+        probe.top = 51
+        original = probe.service_messages
+
+        async def failing(offset_id=0, limit=50):
+            raise TypeNotFoundError()
+
+        probe.service_messages = failing
+        # ... and NO single message is undecodable: this is not one bad message.
+        probe.poison = set()
+        with self.assertLogs("otp_forward", level="WARNING") as logs:
+            await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["error"], "TypeNotFoundError")
+        self.assertEqual(self.state()["unreadable"], [])
+        self.assertEqual(self.state()["pending"], [])
+        self.assertGreater(self.state()["retry_at"], self.now[0])
+        self.assertTrue(any("unknown_type=0x1234abcd" in line for line in logs.output))
+        probe.service_messages = original
+
+    async def test_undecodable_window_too_large_is_deferred_not_guessed(self):
+        await self.baseline()
+        probe = self.use_probe([ServiceEvent(500, self.now[0], "otp", False)], poison={500})
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["error"], "SafeError")
+        self.assertEqual(self.state()["unreadable"], [])
+        self.assertEqual(self.state()["pending"], [])
+        self.assertEqual(probe.probed, [])
+
+    async def test_quarantine_expires_so_the_normal_read_returns(self):
+        await self.baseline()
+        probe = self.use_probe(list(self.history.events), poison={50})
+        probe.top = 50
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["unreadable"], [50])
+        probe.poison = set()  # Telegram no longer sends the unknown object.
+        self.now[0] += 6 * 3600 + 1
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["unreadable"], [])
+        self.assertEqual(probe.paged_calls, 2)
+        self.assertEqual(self.state()["error"], "")
+
+    async def test_probe_read_error_is_not_treated_as_undecodable(self):
+        await self.baseline()
+        probe = self.use_probe(list(self.history.events) + [ServiceEvent(51, self.now[0], "otp", False)],
+                               poison={51})
+        probe.probe_error = FloodWaitError(30)
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["error"], "FloodWaitError")
+        self.assertEqual(self.state()["unreadable"], [])
+        self.assertEqual(self.state()["pending"], [])
+
     # ---- adapter contract (own session, correct peers) ----
+
+    async def test_telethon_adapter_reads_dialog_top_and_one_message(self):
+        from telethon.tl.types import InputDialogPeer, InputPeerUser
+        from sessions import TelethonAdapter
+        adapter = TelethonAdapter()
+        client = AsyncMock()
+        client.get_messages = AsyncMock(return_value=[NS(id=77, date=1800000000, message="x",
+                                                         out=False, chat_id=SERVICE_USER_ID)])
+        adapter.client = client
+        self.assertEqual(await adapter.top_service_message_id(), 0)  # no dialog row yet
+        peer = client.await_args.args[0].peers[0]
+        self.assertIsInstance(peer, InputDialogPeer)
+        self.assertIsInstance(peer.peer, InputPeerUser)
+        self.assertEqual(peer.peer.user_id, SERVICE_USER_ID)
+        event = await adapter.service_message_by_id(77)
+        self.assertEqual((event.message_id, event.date, event.outgoing), (77, 1800000000, False))
+        client.get_messages.assert_awaited_once_with(SERVICE_USER_ID, ids=[77])
+
+    async def test_telethon_adapter_single_message_missing_or_empty_is_none(self):
+        from sessions import TelethonAdapter
+        adapter = TelethonAdapter()
+        adapter.client = NS(get_messages=AsyncMock(return_value=[None]))
+        self.assertIsNone(await adapter.service_message_by_id(78))
+        adapter.client = NS(get_messages=AsyncMock(return_value=[NS(id=79)]))  # not this chat
+        self.assertIsNone(await adapter.service_message_by_id(78))
 
     async def test_telethon_adapter_forwards_from_service_peer(self):
         from sessions import TelethonAdapter

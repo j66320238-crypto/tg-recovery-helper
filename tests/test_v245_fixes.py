@@ -720,6 +720,33 @@ class RenderEntryDashboardTests(unittest.TestCase):
                             extra={"owner_phone": "+919699014190", "detected_phone": "+919699014190"})
         self.assertNotIn("919699014190", html)
 
+    def test_dashboard_shows_unreadable_count_without_ids(self):
+        # v2.45l: an undecodable service message is kept in place. The card
+        # shows only how many - never an ID that could be mistaken for a number
+        # belonging to a person.
+        html = self._render({"pending": [], "forwarded": 3, "unreadable": [193336, 193334]})
+        self.assertIn("Unreadable: 2", html)
+        self.assertIn("delete nahi", html)
+        self.assertNotIn("193336", html)
+        self.assertNotIn("Unreadable", self._render({"pending": [], "forwarded": 3}))
+
+    def test_status_payload_carries_unreadable_count(self):
+        import render_entry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "accounts" / "acct1").mkdir(parents=True)
+            (root / "config.json").write_text(json.dumps({"profiles": ["acct1"]}), encoding="utf-8")
+            (root / "accounts" / "acct1" / "config.json").write_text(json.dumps(
+                {"label": "Account 23", "otp_forward_state": {"pending": [], "unreadable": [7, 9]}}),
+                encoding="utf-8")
+            old = render_entry.ROOT
+            render_entry.ROOT = root
+            try:
+                payload = render_entry._safe_status_payload()
+            finally:
+                render_entry.ROOT = old
+        self.assertEqual(payload["accounts"][0]["fwd_unreadable"], 2)
+
     def test_status_payload_carries_spam_hold(self):
         import render_entry
         with tempfile.TemporaryDirectory() as tmp:

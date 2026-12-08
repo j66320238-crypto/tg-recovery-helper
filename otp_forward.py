@@ -53,6 +53,10 @@ PAGES_PER_TICK = 4
 BATCH = 20  # One forward call carries up to 20 IDs — no trickle, no gaps.
 MAX_PENDING = 100
 MAX_SCAN_IDS = 500
+MAX_UNREADABLE = 50  # v2.45l: undecodable service messages remembered per account.
+MAX_PROBE_IDS = 120  # v2.45l: most single-ID reads used to replace ONE failed paged read.
+PROBE_BUDGET = 60  # v2.45l: wall-clock cap (seconds) for that recovery read.
+UNREADABLE_TTL = 6 * 3600  # v2.45l: after this the normal paged read gets another chance.
 TARGET_RE = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}\Z")
 ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}\Z")
 log = logging.getLogger(__name__)
@@ -71,6 +75,16 @@ def message_id(value) -> int:
     return value
 
 
+def unknown_object_id(error) -> str:
+    """v2.45l: the 4-byte TL type ID Telegram sent that this build cannot
+    decode. It is a type identifier only - never message content, an ID of a
+    person, or anything else from the account."""
+    value = getattr(error, "invalid_constructor_id", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return format(value & 0xFFFFFFFF, "#010x")
+    return ""
+
+
 def forward_state(data: dict) -> dict:
     raw = data.get(STATE_KEY, {})
     allowed = {"initialized", "cursor", "scan", "pending", "last_check", "retry_at",
@@ -78,7 +92,8 @@ def forward_state(data: dict) -> dict:
                "error", "error_notified", "notify_retry_at", "delivery_error",
                "forwarded", "dropped", "dropped_notified",
                "target_unblocked", "last_unblock_at", "otp_ids",
-               "spam_hold", "spam_since", "spam_reason", "spam_reminded"}
+               "spam_hold", "spam_since", "spam_reason", "spam_reminded",
+               "unreadable", "unreadable_since", "unreadable_notified"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SafeError("OTP-forward state is invalid. Restore its private backup.")
     state = {"initialized": False, "cursor": 0, "scan": {}, "pending": [], "last_check": 0,
@@ -86,7 +101,8 @@ def forward_state(data: dict) -> dict:
              "error": "", "error_notified": "", "notify_retry_at": 0,
              "delivery_error": "", "forwarded": 0, "dropped": 0, "dropped_notified": 0,
              "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": [],
-             "spam_hold": False, "spam_since": 0, "spam_reason": "", "spam_reminded": False}
+             "spam_hold": False, "spam_since": 0, "spam_reason": "", "spam_reminded": False,
+             "unreadable": [], "unreadable_since": 0, "unreadable_notified": []}
     state.update(copy.deepcopy(raw))
     if not isinstance(state["initialized"], bool):
         raise SafeError("Invalid OTP-forward baseline flag.")
@@ -95,7 +111,7 @@ def forward_state(data: dict) -> dict:
     for key in ("cursor", "last_check", "retry_at", "fwd_retry_at", "flood_strikes",
                 "last_msg_at",
                 "notify_retry_at", "forwarded", "dropped", "dropped_notified",
-                "target_unblocked", "last_unblock_at", "spam_since"):
+                "target_unblocked", "last_unblock_at", "spam_since", "unreadable_since"):
         state[key] = number(state[key])
     for key in ("error", "error_notified", "delivery_error", "spam_reason"):
         value = state[key]
@@ -119,6 +135,11 @@ def forward_state(data: dict) -> dict:
     if not isinstance(otp_ids, list) or len(otp_ids) > MAX_SCAN_IDS:
         raise SafeError("OTP identifier list is invalid.")
     state["otp_ids"] = [message_id(v) for v in otp_ids]
+    for key in ("unreadable", "unreadable_notified"):
+        value = state[key]
+        if not isinstance(value, list) or len(value) > MAX_UNREADABLE:
+            raise SafeError("OTP-forward unreadable-message list is invalid.")
+        state[key] = sorted({message_id(v) for v in value})
     return state
 
 
@@ -205,9 +226,84 @@ class OtpForwarder:
             for stale_sig in [sig for sig, seen_at in _repeat_log.items() if now - seen_at > 7200]:
                 _repeat_log.pop(stale_sig, None)
         if now - _repeat_log.get(signature, 0) >= 900:
-            log.warning("OTP-forward %s deferred (%s); no text or values logged",
-                        "delivery" if delivery else "check", type(error).__name__)
+            detail = unknown_object_id(error)  # v2.45l: type ID only, never content
+            log.warning("OTP-forward %s deferred (%s%s); no text or values logged",
+                        "delivery" if delivery else "check", type(error).__name__,
+                        (" unknown_type=" + detail) if detail else "")
             _repeat_log[signature] = now
+
+    async def _read_page(self, adapter, state, offset: int, limit: int):
+        """One history page as (events, dialog_top, window_complete).
+
+        v2.45l: Telegram sometimes sends an object this Telethon build cannot
+        decode (a newer API layer rolled out server-side). A paged read then
+        fails as a whole, and while that message sits among the newest few the
+        account's forwarder would pause on EVERY poll. So the affected window
+        is read one message ID at a time instead: the undecodable ID is
+        remembered and left alone, everything else keeps flowing."""
+        if state["unreadable"]:
+            upper = offset or await asyncio.wait_for(adapter.top_service_message_id(), RPC_TIMEOUT)
+            events, _ = await self._probe_window(adapter, state, state["cursor"], upper)
+            return events, upper, True
+        try:
+            page = await asyncio.wait_for(
+                adapter.service_messages(offset_id=offset, limit=limit), RPC_TIMEOUT)
+            return page, 0, False
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if type(error).__name__ != "TypeNotFoundError":
+                raise
+            top_reader = getattr(adapter, "top_service_message_id", None)
+            if top_reader is None:
+                raise
+            upper = offset or await asyncio.wait_for(top_reader(), RPC_TIMEOUT)
+            # The newest page failed: probe the new arrivals, or - when nothing
+            # is new - the few messages below the cursor that page contained.
+            low = state["cursor"] if upper > state["cursor"] else max(upper - MAX_PROBE_IDS, 0)
+            events, found = await self._probe_window(adapter, state, low, upper)
+            if not found:
+                raise  # Not tied to one message: stay deferred, exactly as before.
+            return events, upper, True
+
+    async def _probe_window(self, adapter, state, low: int, high: int):
+        """Read the ID window (low, high] one message at a time.
+
+        Returns (events, undecodable_count). Every call is a plain read-only
+        messages.getMessages; nothing is forwarded, edited or deleted here."""
+        if high <= low:
+            return [], 0
+        if high - low > MAX_PROBE_IDS:
+            raise SafeError("OTP-forward unreadable window is too large to read one by one.")
+        probe = getattr(adapter, "service_message_by_id", None)
+        if probe is None:
+            raise SafeError("OTP-forward adapter cannot read a single service message.")
+        known = set(state["unreadable"])
+        found = 0
+        events = []
+        deadline = time.monotonic() + PROBE_BUDGET
+        for mid in range(low + 1, high + 1):
+            if time.monotonic() > deadline:
+                raise SafeError("OTP-forward single-message read budget exceeded.")
+            try:
+                event = await asyncio.wait_for(probe(mid), RPC_TIMEOUT)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if type(error).__name__ != "TypeNotFoundError":
+                    raise
+                found += 1
+                known.add(mid)
+                log.warning("OTP-forward: one service message could not be decoded "
+                            "(unknown_type=%s); it is kept in place - not forwarded, "
+                            "not deleted", unknown_object_id(error) or "?")
+                continue
+            if event is not None and event.message_id == mid and mid not in known:
+                events.append(event)
+        state["unreadable"] = sorted(known)[-MAX_UNREADABLE:]
+        if found and not state["unreadable_since"]:
+            state["unreadable_since"] = int(self.clock())
+        return events, found
 
     async def poll_account(self, account):
         async with account.engine.lock:
@@ -238,18 +334,25 @@ class OtpForwarder:
                     await _io(self._save, account, state)
                     return  # Baseline only; never replay pre-enable history.
                 scan = state["scan"]
+                if state["unreadable"] and now - state["unreadable_since"] >= UNREADABLE_TTL:
+                    # v2.45l: nothing stays quarantined forever. The normal
+                    # paged read gets another chance; a message that is still
+                    # undecodable is simply detected again.
+                    state["unreadable"] = []
                 for page_index in range(PAGES_PER_TICK):
                     offset = scan.get("offset", 0)
                     limit = FAST_PAGE if page_index == 0 and not offset else PAGE_SIZE
-                    page = await asyncio.wait_for(
-                        adapter.service_messages(offset_id=offset, limit=limit), RPC_TIMEOUT)
+                    page, probed_top, complete = await self._read_page(adapter, state, offset, limit)
                     unique = {e.message_id: e for e in page
-                              if e.message_id > 0 and (not offset or e.message_id < offset)}
+                              if e.message_id > 0 and (not offset or e.message_id < offset)
+                              and e.message_id not in state["unreadable"]}
                     if page and not unique:
                         raise SafeError("OTP-forward history did not advance. No cursor was guessed.")
                     events = list(unique.values())
                     if not scan.get("high"):
                         scan["high"] = max((e.message_id for e in events), default=state["cursor"])
+                    if probed_top > scan["high"]:
+                        scan["high"] = probed_top
                     collected = scan.setdefault("ids", [])
                     otp_seen = list(state.get("otp_ids", []))
                     for e in events:
@@ -259,7 +362,7 @@ class OtpForwarder:
                             if e.kind == "otp" and e.message_id not in otp_seen and len(otp_seen) < MAX_SCAN_IDS:
                                 otp_seen.append(e.message_id)
                     state["otp_ids"] = otp_seen
-                    done = (not page or len(page) < limit
+                    done = (complete or not page or len(page) < limit
                             or any(e.message_id <= state["cursor"] for e in events))
                     if done:
                         new_ids = sorted(set(collected))
@@ -327,7 +430,8 @@ class OtpForwarder:
                 state = forward_state(data)
                 if self.enabled(data) and (state["pending"] or
                                            (state["error"] and state["error"] != state["error_notified"]) or
-                                           state["dropped"] != state["dropped_notified"]):
+                                           state["dropped"] != state["dropped_notified"] or
+                                           not set(state["unreadable"]) <= set(state["unreadable_notified"])):
                     return True
             except Exception:
                 continue
@@ -626,6 +730,10 @@ class OtpForwarder:
             return
         self._sweep_at[account.key] = now + self.SERVICE_SWEEP_SECONDS
         state = forward_state(await _io(account.store.reload))
+        if state["unreadable"]:
+            # v2.45l: something in this chat could not be decoded, so it was
+            # never queued or forwarded. Never delete what was not handled.
+            return
         if state["retry_at"] > now:
             # v2.34: the forward check is in retry backoff, so it has not yet
             # had its chance to queue this arrival. Deleting now could destroy
@@ -745,8 +853,10 @@ class OtpForwarder:
                 await self._sweep_service_chat(account)
             if state["notify_retry_at"] > int(self.clock()):
                 return
+            fresh_unreadable = [i for i in state["unreadable"]
+                                if i not in set(state["unreadable_notified"])]
             attention = bool((state["error"] and state["error"] != state["error_notified"]) or
-                             state["dropped"] != state["dropped_notified"])
+                             state["dropped"] != state["dropped_notified"] or fresh_unreadable)
             if not attention:
                 return
             lines = ["OTP FORWARDING UPDATE", account.label()]
@@ -770,6 +880,11 @@ class OtpForwarder:
                     lines.append("Auto-retry no earlier than: " + stamp(later))
             if state["dropped"] != state["dropped_notified"]:
                 lines.append("Messages dropped after the queue limit: " + str(state["dropped"]))
+            if fresh_unreadable:
+                # v2.45l: say exactly which service messages could not be read.
+                lines.append("Service messages Telegram sent in a format this app cannot read yet "
+                             "(kept in place - not forwarded, not deleted): "
+                             + ", ".join(str(i) for i in fresh_unreadable[-10:]))
             lines.append("Official messages waiting: " + str(len(state["pending"])))
             lines.append("Forwarded total: " + str(state["forwarded"]))
             lines.append("No message text, codes or links are stored or shown.")
@@ -779,7 +894,9 @@ class OtpForwarder:
                 await app.bot.send_message(int(self.controller.reload()["owner_id"]), "\n".join(lines),
                                            reply_markup=keyboard, disable_web_page_preview=True)
                 state.update(error_notified=state["error"], dropped_notified=state["dropped"],
-                             notify_retry_at=0, delivery_error="")
+                             notify_retry_at=0, delivery_error="",
+                             unreadable_notified=sorted(set(state["unreadable_notified"])
+                                                        | set(state["unreadable"]))[-MAX_UNREADABLE:])
                 await _io(self._save, account, state)
             except asyncio.CancelledError:
                 raise
