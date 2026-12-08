@@ -77,23 +77,27 @@ def forward_state(data: dict) -> dict:
                "fwd_retry_at", "flood_strikes", "last_msg_at",
                "error", "error_notified", "notify_retry_at", "delivery_error",
                "forwarded", "dropped", "dropped_notified",
-               "target_unblocked", "last_unblock_at", "otp_ids"}
+               "target_unblocked", "last_unblock_at", "otp_ids",
+               "spam_hold", "spam_since", "spam_reason", "spam_reminded"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SafeError("OTP-forward state is invalid. Restore its private backup.")
     state = {"initialized": False, "cursor": 0, "scan": {}, "pending": [], "last_check": 0,
              "retry_at": 0, "fwd_retry_at": 0, "flood_strikes": 0, "last_msg_at": 0,
              "error": "", "error_notified": "", "notify_retry_at": 0,
              "delivery_error": "", "forwarded": 0, "dropped": 0, "dropped_notified": 0,
-             "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": []}
+             "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": [],
+             "spam_hold": False, "spam_since": 0, "spam_reason": "", "spam_reminded": False}
     state.update(copy.deepcopy(raw))
     if not isinstance(state["initialized"], bool):
         raise SafeError("Invalid OTP-forward baseline flag.")
+    if not isinstance(state["spam_hold"], bool) or not isinstance(state["spam_reminded"], bool):
+        raise SafeError("Invalid OTP-forward spam-hold flag.")
     for key in ("cursor", "last_check", "retry_at", "fwd_retry_at", "flood_strikes",
                 "last_msg_at",
                 "notify_retry_at", "forwarded", "dropped", "dropped_notified",
-                "target_unblocked", "last_unblock_at"):
+                "target_unblocked", "last_unblock_at", "spam_since"):
         state[key] = number(state[key])
-    for key in ("error", "error_notified", "delivery_error"):
+    for key in ("error", "error_notified", "delivery_error", "spam_reason"):
         value = state[key]
         if not isinstance(value, str) or (value and not ERROR_CLASS.match(value)):
             raise SafeError("Invalid OTP-forward error metadata.")
@@ -170,13 +174,23 @@ class OtpForwarder:
             else:
                 delay = retry_delay(error)
                 if self._calm_flood(error):
-                    # Leave a flood-limited ID alone: each repeat waits twice as
-                    # long (15m → 30m → 1h → … → 24h) instead of hammering Telegram.
-                    # A spam-limited (PeerFlood) account therefore settles into ONE
-                    # quiet daily retry instead of endless failing attempts.
                     strikes = min(number(state.get("flood_strikes", 0)) + 1, 24)
                     state["flood_strikes"] = strikes
-                    delay = self._flood_delay(strikes)
+                    if forward:
+                        # v2.45k: Telegram put a spam-limit on this account's
+                        # session. The owner asked for NO forwarding attempts on
+                        # such accounts: every attempt is a fresh risk for the
+                        # session and keeps the limit alive. The queue is HELD
+                        # (nothing lost, nothing deleted) until the owner resumes
+                        # it with an explicit "Retry now".
+                        state["spam_hold"] = True
+                        state["spam_since"] = state["spam_since"] or now
+                        state["spam_reason"] = type(error).__name__[:80]
+                        state["spam_reminded"] = False
+                        delay = 0
+                    else:
+                        # A read-side flood (no timer): back off quietly.
+                        delay = self._flood_delay(strikes)
                 state["fwd_retry_at" if forward else "retry_at"] = now + delay
                 state["error"] = type(error).__name__[:80]
                 state["last_check"] = now
@@ -320,10 +334,47 @@ class OtpForwarder:
         return False
 
     FLOOD_MAX_DELAY = 21600  # v2.45j: 6h cap (was 24h) - 4 quiet tries a day.
+    SPAM_REMIND_AFTER = 86400  # v2.45k: one reminder a day into a spam hold.
 
     @classmethod
     def _flood_delay(cls, strikes: int) -> int:
         return min(900 * (2 ** (max(1, int(strikes)) - 1)), cls.FLOOD_MAX_DELAY)
+
+    @staticmethod
+    def _migrate_legacy_flood_hold(state, now) -> bool:
+        """v2.45k: a state left behind by the OLD flood backoff (spam-limited,
+        still waiting for its next automatic attempt) is put on the new hold
+        instead of being retried. Returns True when the state was changed."""
+        if state["spam_hold"] or not state["pending"] or state["fwd_retry_at"] <= now:
+            return False
+        reason = state["error"] or state["error_notified"]
+        if state["flood_strikes"] < 1 or "flood" not in str(reason).lower():
+            return False
+        state["spam_hold"] = True
+        state["spam_since"] = state["last_check"] or now
+        state["spam_reason"] = str(reason)[:80]
+        state["spam_reminded"] = False
+        return True
+
+    async def _spam_hold_reminder(self, account, app) -> bool:
+        """One nudge per hold: how many messages wait and how to resume."""
+        try:
+            state = forward_state(await _io(account.store.reload))
+            owner = int(self.controller.reload()["owner_id"])
+            text = ("OTP FORWARDING STILL HELD\n" + account.label()
+                    + "\n\nTelegram's spam-limit on this account is still on. "
+                    + str(len(state["pending"])) + " official message(s) are waiting safely."
+                    + "\nNothing is being forwarded or deleted for this account."
+                    + "\n\nTry once: /otpfwd -> Retry now.")
+            await app.bot.send_message(owner, text, disable_web_page_preview=True)
+            state["spam_reminded"] = True
+            await _io(self._save, account, state)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.warning("Spam-hold reminder deferred (%s); no values logged", type(error).__name__)
+            return False
 
     @staticmethod
     def _clear_reported_error(state, now) -> None:
@@ -336,7 +387,7 @@ class OtpForwarder:
         for up to a day."""
         if not (state["error"] and state["error"] == state["error_notified"]):
             return
-        if state["pending"] and state["fwd_retry_at"] > now:
+        if state["spam_hold"] or (state["pending"] and state["fwd_retry_at"] > now):
             return
         state["error"] = ""
 
@@ -509,7 +560,7 @@ class OtpForwarder:
         auto-delete and the owner's full-text notice for all of them.
         """
         otp_pairs, sent_pairs = [], []
-        while state["pending"] and state["fwd_retry_at"] <= now:
+        while state["pending"] and state["fwd_retry_at"] <= now and not state["spam_hold"]:
             batch = state["pending"][:BATCH]
             try:
                 sent_ids = await asyncio.wait_for(
@@ -615,7 +666,9 @@ class OtpForwarder:
                             type(error).__name__)
                 return
             now = int(self.clock())
-            if state["pending"] and state["fwd_retry_at"] <= now:
+            if self._migrate_legacy_flood_hold(state, now):
+                await _io(self._save, account, state)
+            if state["pending"] and state["fwd_retry_at"] <= now and not state["spam_hold"]:
                 try:
                     if locked(data):
                         target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
@@ -682,6 +735,10 @@ class OtpForwarder:
                             pass
                     await self._defer(account, error, forward=True)
                     state = forward_state(await _io(account.store.reload))
+            if state["spam_hold"] and not state["spam_reminded"] \
+                    and now - state["spam_since"] >= self.SPAM_REMIND_AFTER:
+                if await self._spam_hold_reminder(account, app):
+                    state["spam_reminded"] = True
             if self._flag("service_auto_delete_when_locked") and locked(data):
                 # v2.31: while the protection lock is ON, the account's own
                 # service chat stays empty and Telegram is muted+archived once.
@@ -697,16 +754,19 @@ class OtpForwarder:
             if 7 <= len(phone) <= 15:
                 lines.append("Phone: +" + phone)
             if state["error"] and state["error"] != state["error_notified"]:
-                if "peerflood" in state["error"].lower():
-                    lines.append("Telegram spam-limit (PeerFlood) on THIS account's session: forwarding is paused, not broken.")
-                    lines.append("The queue is saved locally and retries quietly once a day; nothing was lost.")
-                    lines.append("If this account does not need OTP forwarding, turn it OFF below (or /otpfwd).")
+                if state["spam_hold"]:
+                    lines.append("Telegram spam-limit (" + (state["spam_reason"] or state["error"])
+                                 + ") on THIS account's session.")
+                    lines.append("Forwarding is HELD for this account: no further attempts are made "
+                                 "automatically, so the session is not hammered.")
+                    lines.append("The queue is saved locally — nothing was lost or deleted.")
+                    lines.append("To try once: /otpfwd → Retry now. To keep it off: turn this account OFF below.")
                 elif "flood" in state["error"].lower() or "wait" in state["error"].lower():
                     lines.append("Paused by a Telegram limit (" + state["error"] + ").")
                 else:
                     lines.append("Forwarding paused (" + state["error"] + ").")
                 later = max(state["retry_at"], state["fwd_retry_at"])
-                if later > int(self.clock()):
+                if not state["spam_hold"] and later > int(self.clock()):
                     lines.append("Auto-retry no earlier than: " + stamp(later))
             if state["dropped"] != state["dropped_notified"]:
                 lines.append("Messages dropped after the queue limit: " + str(state["dropped"]))
@@ -916,7 +976,7 @@ def otp_screen(registry, controller, *, key=None, page=0):
     lines = ["OTP FORWARDING",
              "All-account switch: " + ("ON" if master else "OFF"),
              "While an account's protection lock is ON, its own session forwards new official Telegram (777000) messages to the saved target.",
-             "A spam-limited (PeerFlood) account pauses itself automatically: the queue stays saved locally and retries quietly later.", ""]
+             "A spam-limited (PeerFlood) account is HELD automatically: no forwarding attempt is made and the queue stays saved locally. Resume it with Retry now.", ""]
     rows = []
     for account_key in keys[page * 5:page * 5 + 5]:
         try:
@@ -930,6 +990,8 @@ def otp_screen(registry, controller, *, key=None, page=0):
                     stats += " | Auto-unblocks: " + str(state["target_unblocked"])
                 if state["error"]:
                     stats += " | Last pause: " + state["error"]
+                if state["spam_hold"]:
+                    stats += " | SPAM HOLD (no forwarding)"
             except SafeError:
                 stats = "State needs attention"
             on = bool(data.get(ENABLED_KEY, True))
@@ -940,9 +1002,12 @@ def otp_screen(registry, controller, *, key=None, page=0):
                           callback_data=f"acct:{account_key}:otpfwd_{'off' if on else 'on'}")]
             try:
                 now_ts = int(time.time())
-                paused = bool(state["error"] or state["retry_at"] > now_ts or state["fwd_retry_at"] > now_ts)
+                paused = bool(state["error"] or state["retry_at"] > now_ts
+                              or state["fwd_retry_at"] > now_ts or state["spam_hold"])
                 if on and paused:
                     row.append(Button("Retry now", callback_data=f"acct:{account_key}:otpfwd_retry"))
+                row.append(Button("Spam hold: ON" if state["spam_hold"] else "Spam hold: OFF",
+                                  callback_data=f"acct:{account_key}:otpfwd_hold"))
             except Exception:
                 pass
             rows.append(row)
@@ -962,5 +1027,6 @@ def otp_screen(registry, controller, *, key=None, page=0):
               Button("My IDs", callback_data="myids")],
              [Button("Protection lock", callback_data="protection")]]
     lines.append("If the target ever blocks an account, forwarding auto-unblocks it through that account's own session and retries — the counter above shows how often it happened.")
+    lines.append("Retry all paused skips spam-held accounts: those need the per-account Retry now.")
     lines.append("Changing these switches never touches saved reset jobs, sessions or the protection lock.")
     return "\n".join(lines), Markup(rows)

@@ -886,7 +886,7 @@ async def email_cancel_action(update, context, key):
 async def account_option(update, context, key, action):
     actions = {"refresh", "more", "reset", "live", "check", "cancel", "spam", "verify", "session", "remove", "set",
                "alerts", "alerts_on", "alerts_off", "guard", "guard_on", "guard_off", "devices",
-               "autolock", "otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry",
+               "autolock", "otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold",
                "email", "emailrefresh", "emailchange", "emailresume", "emailcancel"}
     if action not in actions:
         raise SafeError("This account option has expired. Open My IDs again.")
@@ -894,14 +894,23 @@ async def account_option(update, context, key, action):
     if action == "autolock":
         await autolock_action(update, context, key)
         return
-    if action in ("otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry"):
+    if action in ("otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold"):
         rt.registry.get(key)  # A stale/removed account must never fall back.
-        if action == "otpfwd_retry":
+        if action in ("otpfwd_retry", "otpfwd_hold"):
             from otp_forward import STATE_KEY, forward_state
             account = rt.registry.get(key)
             async with account.engine.lock:
                 st = forward_state(account.store.reload())
-                st.update(retry_at=0, fwd_retry_at=0, flood_strikes=0, error="", error_notified="")
+                if action == "otpfwd_retry":
+                    # v2.45k: one explicit attempt; a new spam-limit puts the hold back.
+                    st.update(retry_at=0, fwd_retry_at=0, flood_strikes=0, error="", error_notified="",
+                              spam_hold=False, spam_since=0, spam_reason="", spam_reminded=False)
+                elif st["spam_hold"]:
+                    st.update(spam_hold=False, spam_since=0, spam_reason="", spam_reminded=False)
+                else:
+                    # Owner hold: no forwarding for an account known to be spam-limited.
+                    st.update(spam_hold=True, spam_since=int(time.time()), spam_reason="OwnerHold",
+                              spam_reminded=False, fwd_retry_at=0)
                 account.store.update(**{STATE_KEY: st})
         elif action != "otpfwd":
             account = rt.registry.get(key)
@@ -1650,6 +1659,10 @@ async def _cb_otpfwd_all(update, context, rt):
                 account = rt.registry.get(account_key)
                 async with account.engine.lock:
                     st = forward_state(account.store.reload())
+                    # v2.45k: spam-held accounts are skipped here on purpose -
+                    # they need the per-account "Retry now".
+                    if st["spam_hold"]:
+                        continue
                     if st["error"] or st["retry_at"] or st["fwd_retry_at"] or st["flood_strikes"]:
                         st.update(retry_at=0, fwd_retry_at=0, flood_strikes=0, error="", error_notified="")
                         account.store.update(**{STATE_KEY: st})

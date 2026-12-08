@@ -117,7 +117,8 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
     async def test_state_rejects_non_numeric_or_bad_class(self):
         for bad in ({"cursor": "1"}, {"pending": ["abc"]}, {"error": "flood: 983761"},
                     {"forwarded": -1}, {"pending": [0]}, {"fwd_retry_at": "soon"},
-                    {"flood_strikes": -1}):
+                    {"flood_strikes": -1}, {"spam_hold": "yes"}, {"spam_reminded": 1},
+                    {"spam_since": "x"}, {"spam_reason": "flood: 12"}):
             with self.subTest(bad=bad), self.assertRaises(SafeError):
                 forward_state({STATE_KEY: bad})
 
@@ -289,44 +290,80 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.history.forwarded, [("@tgidsel", [51])])
         self.assertEqual(self.state()["pending"], [])
 
-    async def test_peer_flood_leaves_the_id_alone_and_notifies_only_once(self):
+    async def test_spam_limited_account_is_held_and_never_retried(self):
+        # v2.45k: Telegram's spam-limit (PeerFlood) on an account means NO more
+        # forwarding attempts for it - not now, not hours later, not days later.
         await self.baseline()
         await self.new_message(51)
         self.history.forward_error = PeerFloodError()
         await self.forwarder.flush_account(self.a, self.app)
-        self.assertEqual(self.app.bot.send_message.await_count, 1)
+        self.assertEqual(self.app.bot.send_message.await_count, 1)  # owner told once
         state = self.state()
+        self.assertTrue(state["spam_hold"])
+        self.assertEqual(state["spam_reason"], "PeerFloodError")
+        self.assertEqual(state["spam_since"], self.now[0])
         self.assertEqual(state["error"], "PeerFloodError")
-        self.assertEqual(state["flood_strikes"], 1)
-        self.assertGreaterEqual(state["fwd_retry_at"] - self.now[0], 900)  # no hammering
-        # Polling keeps running during the pause (guard/security stay active).
-        # v2.45j: the reported error is NOT cleared while the queue is still
-        # paused behind it - a flood-limited account used to go silent on the
-        # dashboard while its codes sat in the queue.
-        await self.forwarder.poll_account(self.a)
-        self.assertEqual(self.state()["error"], "PeerFloodError")
-        self.assertEqual(self.state()["error_notified"], "PeerFloodError")
-        # A paused flush neither retries nor re-notifies.
-        await self.forwarder.flush_account(self.a, self.app)
-        self.assertEqual(self.app.bot.send_message.await_count, 1)
-        self.assertEqual(self.state()["pending"], [51])
-        # The next failure waits twice as long — the limited ID is left alone.
-        self.now[0] = state["fwd_retry_at"] + 1
-        await self.forwarder.flush_account(self.a, self.app)
-        self.assertEqual(self.app.bot.send_message.await_count, 1)
-        after = self.state()
-        self.assertEqual(after["error"], "PeerFloodError")
-        self.assertEqual(after["flood_strikes"], 2)
-        self.assertGreaterEqual(after["fwd_retry_at"] - self.now[0], 1800)
-        self.assertEqual(after["pending"], [51])  # nothing lost while paused
-        # Once the pause is over and the queue really drains, the reason clears.
+        self.assertEqual(state["pending"], [51])
         self.history.forward_error = None
-        self.now[0] = after["fwd_retry_at"] + 1
+        for step in (60, 3600, 6 * 3600, 3 * 86400):
+            self.now[0] += step
+            await self.forwarder.flush_account(self.a, self.app)
+            self.assertEqual(self.history.forwarded, [], "a held account must never be forwarded")
+            self.assertEqual(self.state()["pending"], [51])
+            self.assertTrue(self.state()["spam_hold"])
+        self.assertEqual(self.app.bot.send_message.await_count, 2)  # one 24h reminder only
+        # Polling (read-only) keeps working: new arrivals are queued, nothing lost.
+        self.history.events.append(ServiceEvent(52, self.now[0], "otp", False))
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["pending"], [51, 52])
+        # The owner resumes: exactly one attempt, and it goes through.
+        st = self.state()
+        st.update(spam_hold=False, spam_since=0, spam_reason="", spam_reminded=False,
+                  retry_at=0, fwd_retry_at=0, flood_strikes=0, error="", error_notified="")
+        self.a.store.update(**{STATE_KEY: st})
         await self.forwarder.flush_account(self.a, self.app)
-        drained = self.state()
-        self.assertEqual(drained["pending"], [])
-        self.assertEqual(drained["forwarded"], 1)
-        self.assertEqual(drained["error"], "")
+        self.assertEqual(self.history.forwarded, [("@tgidsel", [51, 52])])
+        self.assertEqual(self.state()["pending"], [])
+        self.assertFalse(self.state()["spam_hold"])
+
+    async def test_owner_can_hold_and_release_an_account_manually(self):
+        await self.baseline()
+        await self.new_message(51)
+        st = self.state()
+        st.update(spam_hold=True, spam_since=self.now[0], spam_reason="OwnerHold")
+        self.a.store.update(**{STATE_KEY: st})
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [])
+        self.assertEqual(self.state()["pending"], [51])
+        st = self.state()
+        st.update(spam_hold=False, spam_since=0, spam_reason="", spam_reminded=False)
+        self.a.store.update(**{STATE_KEY: st})
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [("@tgidsel", [51])])
+
+    async def test_legacy_flood_backoff_state_is_held_instead_of_retried(self):
+        await self.baseline()
+        await self.new_message(51)
+        st = self.state()
+        st.update(error="", error_notified="PeerFloodError", flood_strikes=12,
+                  fwd_retry_at=self.now[0] + 3600)
+        self.a.store.update(**{STATE_KEY: st})
+        await self.forwarder.flush_account(self.a, self.app)  # still inside the old backoff
+        held = self.state()
+        self.assertTrue(held["spam_hold"])
+        self.assertEqual(held["spam_reason"], "PeerFloodError")
+        self.now[0] += 7200  # the old automatic retry time comes and goes
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [])
+        self.assertEqual(self.state()["pending"], [51])
+
+    async def test_state_accepts_spam_hold_fields(self):
+        st = forward_state({STATE_KEY: {"spam_hold": True, "spam_since": 5,
+                                        "spam_reason": "PeerFloodError", "spam_reminded": True}})
+        self.assertTrue(st["spam_hold"])
+        self.assertEqual(st["spam_since"], 5)
+        self.assertEqual(st["spam_reason"], "PeerFloodError")
+        self.assertTrue(st["spam_reminded"])
 
     async def test_second_message_ten_seconds_later_is_forwarded_too(self):
         await self.baseline()

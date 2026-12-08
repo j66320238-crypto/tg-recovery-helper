@@ -329,7 +329,9 @@ def _dashboard_html() -> str:
             reset_line = "Reset: —"
             reset_chip = ("gray", "IDLE")
 
-        if not err:
+        if hold:
+            state_chip = ("red", "SPAM HOLD")
+        elif not err:
             state_chip = ("green", "CHALU ✓")
         elif err == "SafeError":
             state_chip = ("amber", "SAFE-WAIT")
@@ -338,6 +340,14 @@ def _dashboard_html() -> str:
 
         queue_line = f"{pending} pending (safe)" if pending else "khaali"
         fwd_retry = int(st.get("fwd_retry_at") or 0)
+        hold = bool(st.get("spam_hold"))
+        hold_since = int(st.get("spam_since") or 0)
+        if hold:
+            since = (datetime.fromtimestamp(hold_since, IST).strftime("%d %b %H:%M IST")
+                     if hold_since else "")
+            queue_line = (f"{pending} pending — ⏸ spam-limit: forward band hai"
+                          + (f" (since {since})" if since else "")
+                          + " · /otpfwd → Retry now")
         if pending and fwd_retry > now:
             # v2.45j: a paused queue must never look healthy. Shows the reason
             # and the exact IST time of the next automatic retry.
@@ -472,6 +482,9 @@ def _safe_status_payload() -> dict:
                 "flood_strikes": int(st.get("flood_strikes") or 0),
                 "fwd_dropped": int(st.get("dropped") or 0),
                 "fwd_last_check": int(st.get("last_check") or 0),
+                "spam_hold": bool(st.get("spam_hold") or False),
+                "spam_since": int(st.get("spam_since") or 0),
+                "spam_reason": str(st.get("spam_reason") or ""),
             })
     except (OSError, ValueError):
         pass
