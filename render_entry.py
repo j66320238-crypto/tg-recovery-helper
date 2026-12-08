@@ -348,7 +348,7 @@ def _dashboard_html() -> str:
             queue_line = (f"{pending} pending — ⏸ spam-limit: forward band hai"
                           + (f" (since {since})" if since else "")
                           + " · /otpfwd → Retry now")
-        if pending and fwd_retry > now:
+        elif pending and fwd_retry > now:
             # v2.45j: a paused queue must never look healthy. Shows the reason
             # and the exact IST time of the next automatic retry.
             till = datetime.fromtimestamp(fwd_retry, IST).strftime("%d %b %H:%M IST")

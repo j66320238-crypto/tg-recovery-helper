@@ -700,10 +700,13 @@ class RenderEntryDashboardTests(unittest.TestCase):
     def test_dashboard_renders_spam_hold(self):
         html = self._render({"pending": [1, 2], "forwarded": 0, "spam_hold": True,
                              "spam_since": int(time.time()) - 7200,
-                             "spam_reason": "PeerFloodError"})
+                             "spam_reason": "PeerFloodError",
+                             "fwd_retry_at": int(time.time()) + 6 * 3600})
         self.assertIn("SPAM HOLD", html)
         self.assertIn("spam-limit", html)
         self.assertIn("Account 9", html)
+        # A held account has NO automatic retry: the line must never promise one.
+        self.assertNotIn("auto-retry", html)
 
     def test_dashboard_renders_healthy_and_paused(self):
         self.assertIn("CHALU", self._render({"pending": [], "forwarded": 7}))
