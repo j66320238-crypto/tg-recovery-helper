@@ -318,6 +318,8 @@ def _dashboard_html() -> str:
         devices = int(guard.get("other_devices") or 0) if guard.get("initialized") else None
         guard_check = int(guard.get("last_check") or 0)
         last_msg = int(st.get("last_msg_at") or 0)
+        hold = bool(st.get("spam_hold"))
+        hold_since = int(st.get("spam_since") or 0)
 
         if status == "waiting" and until > now:
             reset_line = f"Reset: {_esc(_fmt_countdown(until, now))} baaki"
@@ -340,8 +342,6 @@ def _dashboard_html() -> str:
 
         queue_line = f"{pending} pending (safe)" if pending else "khaali"
         fwd_retry = int(st.get("fwd_retry_at") or 0)
-        hold = bool(st.get("spam_hold"))
-        hold_since = int(st.get("spam_since") or 0)
         if hold:
             since = (datetime.fromtimestamp(hold_since, IST).strftime("%d %b %H:%M IST")
                      if hold_since else "")
@@ -522,7 +522,16 @@ class _Handler(BaseHTTPRequestHandler):
             })
             return
         if parsed.path in ("/", "/dashboard", "/status.html"):
-            self._send_html(_dashboard_html())
+            try:
+                self._send_html(_dashboard_html())
+            except Exception as error:  # never drop the connection: a 502 page
+                # from the proxy hides the real cause and looks like an outage.
+                print(f"[render_entry] dashboard render failed ({type(error).__name__})", flush=True)
+                self._send_html("<!doctype html><meta charset='utf-8'>"
+                                "<title>Dashboard</title>"
+                                "<p style='font-family:sans-serif;padding:2em'>"
+                                "Dashboard abhi render nahi hua — bot chalu hai. "
+                                "Thodi der me refresh karein.</p>")
             return
         if parsed.path == "/api/status":
             expected = os.environ.get("RENDER_STATUS_KEY", "").strip()

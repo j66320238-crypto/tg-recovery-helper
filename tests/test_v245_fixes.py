@@ -1,6 +1,7 @@
 """v2.45 gates: bounded off-loop state I/O, warning dedupe, last_msg_at,
 runtime->durable session sync-back, and bounded Telegram RPCs (call_once)."""
 import asyncio
+import json
 import sys
 import tempfile
 import time
@@ -670,3 +671,69 @@ class FloodPauseVisibilityTests(unittest.TestCase):
         self.assertEqual(cls._flood_delay(12), cls.FLOOD_MAX_DELAY)
         self.assertEqual(cls.FLOOD_MAX_DELAY, 21600)
         self.assertLessEqual(cls._flood_delay(24), 21600)
+
+
+class RenderEntryDashboardTests(unittest.TestCase):
+    """v2.45k regression: the public dashboard must render for every state
+    combination (a NameError here closes the connection and the proxy answers
+    502, which looks like a full outage)."""
+
+    def _render(self, state, extra=None):
+        import render_entry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "accounts" / "acct1").mkdir(parents=True)
+            (root / "config.json").write_text(json.dumps({"profiles": ["acct1"]}), encoding="utf-8")
+            cfg = {"label": "Account 9", "otp_forward_state": state,
+                   "reset_status": "waiting", "reset_until_date": int(time.time()) + 3600,
+                   "protection_state": {"initialized": True, "other_devices": 0,
+                                        "last_check": int(time.time())}}
+            cfg.update(extra or {})
+            (root / "accounts" / "acct1" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            old = render_entry.ROOT
+            render_entry.ROOT = root
+            try:
+                return render_entry._dashboard_html()
+            finally:
+                render_entry.ROOT = old
+
+    def test_dashboard_renders_spam_hold(self):
+        html = self._render({"pending": [1, 2], "forwarded": 0, "spam_hold": True,
+                             "spam_since": int(time.time()) - 7200,
+                             "spam_reason": "PeerFloodError"})
+        self.assertIn("SPAM HOLD", html)
+        self.assertIn("spam-limit", html)
+        self.assertIn("Account 9", html)
+
+    def test_dashboard_renders_healthy_and_paused(self):
+        self.assertIn("CHALU", self._render({"pending": [], "forwarded": 7}))
+        self.assertIn("auto-retry", self._render({"pending": [3], "forwarded": 0,
+                                                  "fwd_retry_at": int(time.time()) + 600,
+                                                  "error": "FloodWaitError"}))
+        self.assertIn("khaali", self._render({}))
+
+    def test_dashboard_never_shows_phone_digits(self):
+        html = self._render({"pending": [], "forwarded": 1},
+                            extra={"owner_phone": "+919699014190", "detected_phone": "+919699014190"})
+        self.assertNotIn("919699014190", html)
+
+    def test_status_payload_carries_spam_hold(self):
+        import render_entry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "accounts" / "acct1").mkdir(parents=True)
+            (root / "config.json").write_text(json.dumps({"profiles": ["acct1"]}), encoding="utf-8")
+            (root / "accounts" / "acct1" / "config.json").write_text(json.dumps(
+                {"label": "Account 9", "otp_forward_state": {"pending": [1], "spam_hold": True,
+                                                              "spam_since": 5, "spam_reason": "PeerFloodError"}}),
+                encoding="utf-8")
+            old = render_entry.ROOT
+            render_entry.ROOT = root
+            try:
+                payload = render_entry._safe_status_payload()
+            finally:
+                render_entry.ROOT = old
+        acc = payload["accounts"][0]
+        self.assertTrue(acc["spam_hold"])
+        self.assertEqual(acc["spam_reason"], "PeerFloodError")
+        self.assertEqual(acc["spam_since"], 5)
