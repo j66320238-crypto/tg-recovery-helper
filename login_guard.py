@@ -869,7 +869,11 @@ class LoginGuard:
                     if removed: await asyncio.gather(*removed, return_exceptions=True)
                     for key in keys:
                         if key not in tasks or tasks[key].done():
-                            if key in tasks and not tasks[key].cancelled(): tasks[key].exception()
+                            if key in tasks and not tasks[key].cancelled():
+                                try:
+                                    tasks[key].exception()
+                                except BaseException:
+                                    pass  # v2.45i: never let retrieval kill the supervisor
                             tasks[key] = asyncio.create_task(self._account_worker(key, app), name="login-protection-account")
                 except asyncio.CancelledError: raise
                 except Exception as error:

@@ -196,6 +196,37 @@ def _log_tail(root: Path, lines: int = 40) -> list:
         return []
 
 
+def _task_health(root: Path) -> dict:
+    # Background-task restart counters written by supervisor.py (class names
+    # only, never values). PRIVATE /api/status only.
+    try:
+        data = json.loads((root / "task_health.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_SHORT_LIFE = False
+
+
+def _boot_marker(root: Path) -> None:
+    # Detects a restart loop: if the previous life of this service was shorter
+    # than 20 minutes, say so in the logs and expose it in the private status.
+    global _SHORT_LIFE
+    path = root / ".render_boot"
+    try:
+        previous = path.stat().st_mtime
+        _SHORT_LIFE = (time.time() - previous) < 1200
+        if _SHORT_LIFE:
+            print("[render_entry] RECURRING RESTART: previous life was under 20 minutes", flush=True)
+    except OSError:
+        _SHORT_LIFE = False
+    try:
+        path.write_text(str(int(time.time())), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _file_age(path: Path) -> int | None:
     try:
         return max(0, int(time.time() - path.stat().st_mtime))
@@ -218,21 +249,25 @@ def _stamp_watchdog(proc: "subprocess.Popen", root: Path, threshold: int = 600, 
             if proc.poll() is not None:
                 print("[render_entry] bot process exited — asking Render to restart", flush=True)
                 os._exit(0)
-            age = _file_age(stamp)
             if time.time() - started < grace:
                 # v2.45h: boot grace. The stamp on disk belongs to the PREVIOUS
                 # life; a slow startup must get the chance to write a fresh one.
                 # Without this the watchdog killed the bot 20s after every boot
                 # and the service crash-looped forever.
                 continue
-            if age is not None and age > threshold:
-                print(f"[render_entry] forwarder stamp stale {age}s — restarting service", flush=True)
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                time.sleep(2)
-                os._exit(0)
+            # v2.45i: both liveness stamps. forwarder = OTP supervisor alive;
+            # event-loop = the loop itself is turning. Either going stale for
+            # longer than the threshold is a true freeze -> fresh process.
+            for name, path in (("forwarder", stamp), ("event-loop", root / ".heartbeat")):
+                age = _file_age(path)
+                if age is not None and age > threshold:
+                    print(f"[render_entry] {name} stamp stale {age}s — restarting service", flush=True)
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    time.sleep(2)
+                    os._exit(0)
         except Exception as error:  # never let the watchdog itself die
             print(f"[render_entry] watchdog hiccup: {type(error).__name__}", flush=True)
 
@@ -400,6 +435,8 @@ def _safe_status_payload() -> dict:
         "otp_heartbeat_age_s": _file_age(ROOT / ".otp_heartbeat"),
         "outbound_ip": _outbound_ip(),
         "bot_log_tail": _log_tail(ROOT),
+        "task_health": _task_health(ROOT),
+        "short_previous_life": _SHORT_LIFE,
         "accounts": [],
     }
     try:
@@ -486,6 +523,7 @@ def main() -> int:
     thread.start()
     _sync_code_to_data_dir()
     _bootstrap_from_ssh()
+    _boot_marker(ROOT)
     _lock_host_rotation()
     _prune_profiles()
     print(f"[render_entry] outbound IP: {_outbound_ip()}", flush=True)

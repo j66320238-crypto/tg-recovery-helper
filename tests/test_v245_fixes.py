@@ -290,3 +290,173 @@ class SupervisorSurvivalTests(unittest.IsolatedAsyncioTestCase):
                     await sup
             finally:
                 otp_forward.DISCOVERY_INTERVAL = old
+
+
+class SupervisorSurvivalTests(unittest.IsolatedAsyncioTestCase):
+    """v2.45h: the forwarder supervisor must never die on a reaped worker,
+    and the reaper must age a worker from its CURRENT cycle, not its spawn."""
+
+    def _forwarder(self):
+        import otp_forward
+        fw = object.__new__(otp_forward.OtpForwarder)
+        fw.registry = {"a": object()}
+        fw.clock = lambda: 0
+        return fw
+
+    async def test_reaper_ages_from_current_cycle(self):
+        fw = self._forwarder()
+        fw.MAX_CYCLE_SECONDS = 900
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(asyncio.sleep(30))
+        try:
+            times = {"a": loop.time()}          # cycle started just now
+            fw._reap_stuck({"a": task}, times)
+            self.assertEqual(task.cancelling(), 0, "healthy current cycle must not be reaped")
+            times["a"] = loop.time() - 1000      # genuinely stuck cycle (cancel window)
+            fw._reap_stuck({"a": task}, times)
+            self.assertGreater(task.cancelling(), 0, "stuck cycle must be cancelled")
+        finally:
+            task.cancel()
+
+    async def test_supervisor_survives_reaped_worker(self):
+        import otp_forward
+        fw = self._forwarder()
+        fw.MAX_CYCLE_SECONDS = 0.02
+        fw.FWD_HB_EVERY = 1
+
+        class _Ctl:
+            root = None
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            _Ctl.root = __import__("pathlib").Path(tmp)
+            fw.controller = _Ctl()
+
+            async def fake_worker(key, app):
+                while True:
+                    times = getattr(fw, "_cycle_times", None)
+                    if times is not None:
+                        times[key] = asyncio.get_running_loop().time()
+                    await asyncio.sleep(0.01)
+
+            fw._account_worker = fake_worker
+            old = otp_forward.DISCOVERY_INTERVAL
+            otp_forward.DISCOVERY_INTERVAL = 0.01
+            try:
+                sup = asyncio.create_task(fw.worker(None))
+                await asyncio.sleep(0.6)
+                self.assertFalse(sup.done(), "supervisor must survive cancelled workers")
+                self.assertTrue((_Ctl.root / ".otp_heartbeat").exists(), "stamp must keep being written")
+                sup.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await sup
+            finally:
+                otp_forward.DISCOVERY_INTERVAL = old
+
+
+class SupervisorTests(unittest.IsolatedAsyncioTestCase):
+    """v2.45i: no background task may stay dead."""
+
+    async def _run(self, factory, *, forever=True, seconds=0.35):
+        import supervisor
+        old_min, old_max = supervisor.BACKOFF_MIN, supervisor.BACKOFF_MAX
+        supervisor.BACKOFF_MIN, supervisor.BACKOFF_MAX = 0.01, 0.02
+        with tempfile.TemporaryDirectory() as tmp:
+            health = Path(tmp) / "task_health.json"
+            task = asyncio.create_task(
+                supervisor.supervised("unit", factory, forever=forever, health_path=health))
+            try:
+                await asyncio.sleep(seconds)
+                self.assertFalse(task.done(), "supervised task should still be running")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                supervisor.BACKOFF_MIN, supervisor.BACKOFF_MAX = old_min, old_max
+            import json as _json
+            data = _json.loads(health.read_text()) if health.exists() else {}
+            return data
+
+    async def test_restarts_after_exception(self):
+        calls = []
+
+        async def boom():
+            calls.append(1)
+            raise ValueError("secret-value-must-not-be-recorded")
+
+        data = await self._run(boom)
+        self.assertGreaterEqual(len(calls), 3, "a dying task must be re-entered")
+        self.assertEqual(data["unit"]["last_error"], "ValueError")
+        self.assertGreaterEqual(data["unit"]["restarts"], 2)
+
+    async def test_restarts_after_cancelled_inner(self):
+        # The 8 Dec failure mode: a BaseException (CancelledError) escaping the
+        # inner task used to leave the feature dead in silence.
+        calls = []
+
+        async def cancelled():
+            calls.append(1)
+            raise asyncio.CancelledError()
+
+        data = await self._run(cancelled)
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(data["unit"]["last_error"], "CancelledError")
+
+    async def test_forever_task_returning_is_restarted(self):
+        calls = []
+
+        async def returns():
+            calls.append(1)
+
+        data = await self._run(returns)
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(data["unit"]["last_error"], "returned")
+
+    async def test_one_shot_task_returns_once(self):
+        calls = []
+
+        async def once():
+            calls.append(1)
+
+        import supervisor
+        with tempfile.TemporaryDirectory() as tmp:
+            await supervisor.supervised("oneshot", once, forever=False,
+                                        health_path=Path(tmp) / "h.json")
+        self.assertEqual(len(calls), 1)
+
+    async def test_one_shot_gives_up_after_max_attempts(self):
+        calls = []
+
+        async def boom():
+            calls.append(1)
+            raise RuntimeError()
+
+        import supervisor
+        old_min = supervisor.BACKOFF_MIN
+        supervisor.BACKOFF_MIN = 0.001
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                await supervisor.supervised("oneshot", boom, forever=False, max_attempts=3,
+                                            health_path=Path(tmp) / "h.json")
+        finally:
+            supervisor.BACKOFF_MIN = old_min
+        self.assertEqual(len(calls), 3)
+
+    async def test_shutdown_cancel_propagates(self):
+        async def sleeper():
+            await asyncio.sleep(30)
+
+        import supervisor
+        task = asyncio.create_task(supervisor.supervised("s", sleeper))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_system_exit_propagates(self):
+        async def exits():
+            raise SystemExit(3)
+
+        import supervisor
+        with self.assertRaises(SystemExit):
+            await supervisor.supervised("x", exits)

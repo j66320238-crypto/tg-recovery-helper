@@ -341,7 +341,10 @@ class SecurityMonitor:
                     for key in keys:
                         if key not in tasks or tasks[key].done():
                             if key in tasks and not tasks[key].cancelled():
-                                tasks[key].exception()  # Retrieve an isolated failure, never its text.
+                                try:
+                                    tasks[key].exception()  # Retrieve an isolated failure, never its text.
+                                except BaseException:
+                                    pass  # v2.45i: never let retrieval kill the supervisor
                             tasks[key] = asyncio.create_task(self._account_worker(key, app), name="security-alert-account")
                 except asyncio.CancelledError:
                     raise

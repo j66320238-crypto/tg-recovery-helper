@@ -267,9 +267,16 @@ class Runtime:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                # v2.45i: the interval/delay computation used to sit OUTSIDE
+                # this guard, so one failing config read or next_due() killed
+                # the scheduler task in silence - no saved reset would ever be
+                # applied again. Now a failure only delays the next pass.
                 log.warning("Scheduler iteration failed (%s); no raw values logged", type(error).__name__)
-            interval = int(self.store.data.get("scheduler_interval_seconds", 3600))
-            await asyncio.sleep(scheduler_delay(int(time.time()), interval, self.registry.next_due()))
+                delay = 60
+            else:
+                interval = int(self.store.data.get("scheduler_interval_seconds", 3600))
+                delay = scheduler_delay(int(time.time()), interval, self.registry.next_due())
+            await asyncio.sleep(delay)
 
     @staticmethod
     def _touch_heartbeat(hb: Path):
@@ -289,7 +296,11 @@ class Runtime:
                 # other task with this write; the stamp still goes stale, so
                 # the external watchdog keeps detecting true freezes.
                 await asyncio.wait_for(asyncio.to_thread(self._touch_heartbeat, hb), 15)
-            except (OSError, asyncio.TimeoutError):
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # v2.45i: a stamp write failing with any other type used to
+                # end the heartbeat task silently.
                 pass
             await asyncio.sleep(60)
 
@@ -381,8 +392,12 @@ class Runtime:
                 raise
             except Exception as error:
                 log.warning("Daily audit iteration failed (%s); no raw values logged", type(error).__name__)
-            interval = int(self.store.reload().get("daily_audit_seconds", 86400))
-            await asyncio.sleep(max(3600, interval))
+                delay = 3600
+            else:
+                # v2.45i: reload() sat outside the guard - one disk error ended
+                # the daily reset audit for the rest of the process life.
+                delay = max(3600, int(self.store.reload().get("daily_audit_seconds", 86400)))
+            await asyncio.sleep(delay)
 
     async def probe_time_offset(self):
         """v2.43: compare THIS host's clock with Telegram's own server time.
@@ -528,7 +543,10 @@ class Runtime:
                 raise
             except Exception as error:
                 log.warning("Daily digest deferred (%s)", type(error).__name__)
-            await asyncio.sleep(max(3600, int(self.store.reload().get("log_digest_seconds", 86400))))
+                delay = 3600
+            else:
+                delay = max(3600, int(self.store.reload().get("log_digest_seconds", 86400)))
+            await asyncio.sleep(delay)
 
 
 WELCOME = (
@@ -2213,18 +2231,37 @@ async def on_startup(app: Application):
         ])
     except Exception as error:
         log.warning("Bot command menu sync deferred (%s)", type(error).__name__)
-    rt.task = asyncio.create_task(rt.worker(app), name="multi-account-recovery-scheduler")
-    rt.maintenance_task = asyncio.create_task(rt.maintenance(), name="local-file-maintenance")
-    rt.heartbeat_task = asyncio.create_task(rt.heartbeat(), name="event-loop-heartbeat")
-    rt.audit_task = asyncio.create_task(rt.audit_worker(app), name="daily-reset-monitor")
-    rt.security_task = asyncio.create_task(rt.security.worker(app), name="code-free-security-alert-supervisor")
-    rt.guard_task = asyncio.create_task(rt.guard.worker(app), name="new-login-protection-supervisor")
-    rt.otp_forward_task = asyncio.create_task(rt.otp_forward.worker(app), name="otp-forward-supervisor")
-    rt.backup_task = asyncio.create_task(rt.backup.worker(app), name="auto-backup-zip-mailer")
-    rt.time_task = asyncio.create_task(rt.time_worker(), name="server-time-check")
-    rt.digest_task = asyncio.create_task(rt.digest_worker(app), name="daily-warning-digest")
-    rt.host_task = asyncio.create_task(rt.host_worker(app), name="host-sync-and-rotation")
-    rt.email_task = asyncio.create_task(rt.email_status_baseline(), name="login-email-status-baseline")
+    # v2.45i: a bigger default IO pool. The stock pool is ~5 threads on a
+    # 1-CPU instance; a few threads stuck on a disk stall used to starve every
+    # other to_thread() caller (state reads, session copies, backups).
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        asyncio.get_running_loop().set_default_executor(
+            ThreadPoolExecutor(max_workers=24, thread_name_prefix="trh-io"))
+    except Exception as error:
+        log.warning("IO pool resize deferred (%s)", type(error).__name__)
+    # v2.45i: no background task may stay dead. Each one is re-entered by
+    # supervisor.supervised() after any death; restarts are counted in
+    # task_health.json (class names only) and shown in the private status.
+    from supervisor import supervised
+    _health = rt.store.root / "task_health.json"
+
+    def _spawn(name, factory, *, forever=True):
+        return asyncio.create_task(
+            supervised(name, factory, forever=forever, health_path=_health, log=log), name=name)
+
+    rt.task = _spawn("multi-account-recovery-scheduler", lambda: rt.worker(app))
+    rt.maintenance_task = _spawn("local-file-maintenance", rt.maintenance, forever=False)
+    rt.heartbeat_task = _spawn("event-loop-heartbeat", rt.heartbeat)
+    rt.audit_task = _spawn("daily-reset-monitor", lambda: rt.audit_worker(app))
+    rt.security_task = _spawn("code-free-security-alert-supervisor", lambda: rt.security.worker(app))
+    rt.guard_task = _spawn("new-login-protection-supervisor", lambda: rt.guard.worker(app))
+    rt.otp_forward_task = _spawn("otp-forward-supervisor", lambda: rt.otp_forward.worker(app))
+    rt.backup_task = _spawn("auto-backup-zip-mailer", lambda: rt.backup.worker(app))
+    rt.time_task = _spawn("server-time-check", rt.time_worker)
+    rt.digest_task = _spawn("daily-warning-digest", lambda: rt.digest_worker(app))
+    rt.host_task = _spawn("host-sync-and-rotation", lambda: rt.host_worker(app))
+    rt.email_task = _spawn("login-email-status-baseline", rt.email_status_baseline, forever=False)
     log.info("Multi-account bot v%s initialized; a due reset is applied on time; this session is kept", VERSION)
 
 
