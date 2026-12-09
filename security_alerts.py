@@ -34,14 +34,26 @@ CODE_WORDS = re.compile(
     r"sign[ -]?in\s*code|your\s+(?:telegram\s+)?code|password\s*reset\s*code|\botp\b|"
     r"код\s*(?:для\s*)?(?:входа|подтверждения)|c[oó]digo\s*(?:de\s*)?(?:inicio|acceso|verificaci[oó]n)|"
     r"code\s*(?:de\s*)?(?:connexion|v[eé]rification)|anmeldecode|登录验证码|登錄驗證碼|"
-    r"लॉगिन\s*कोड|सत्यापन\s*कोड|رمز\s*(?:الدخول|التحقق)", re.IGNORECASE,
+    r"लॉगिन\s*कोड|सत्यापन\s*कोड|رمز\s*(?:تسجيل\s*)?(?:الدخول|التحقق)", re.IGNORECASE,
 )
 CODE_DIGITS = re.compile(r"(?<!\d)\d{4,8}(?!\d)")
+CODE_NEAR = 32  # v2.46: a real code follows its code words closely.
 
 
 def classify_service_text(text: str | None) -> str:
+    """'otp' only when a code word is followed closely by a 4-8 digit code.
+
+    v2.46: the old "code word anywhere AND digits anywhere" rule mislabelled
+    official security notices as OTPs - "Incomplete login attempt ... on
+    09/12/2026 ... Please don't share login codes with others" matched the
+    words 'login codes' plus the year. A genuine code always follows its code
+    words, so the digit run must sit right behind one.
+    """
     text = str(text or "")[:8192]
-    return "otp" if CODE_WORDS.search(text) and CODE_DIGITS.search(text) else "message"
+    for match in CODE_WORDS.finditer(text):
+        if CODE_DIGITS.search(text, match.end(), match.end() + CODE_NEAR):
+            return "otp"
+    return "message"
 
 
 @dataclass(frozen=True)

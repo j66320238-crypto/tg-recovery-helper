@@ -26,6 +26,35 @@ from login_email import LoginEmailCode, LoginEmailReceipt
 
 log = logging.getLogger(__name__)
 
+# v2.46: Telegram still sends dialog#d58a08c6, which Telethon 1.46 cannot decode.
+# Registering it keeps getDialogs / getPeerDialogs (and Telethon's own entity
+# fallback) from failing the whole response. Idempotent; see tlcompat.py.
+try:
+    import tlcompat as _tlcompat
+
+    _tlcompat.install()
+except Exception:  # pragma: no cover - never let a shim break the import
+    pass
+
+# Peer-addressing errors worth ONE retry with the other addressing form.
+_PEER_RETRY_CLASSES = {"UserIdInvalidError", "PeerIdInvalidError",
+                       "InputUserDeactivatedError", "ChannelInvalidError"}
+
+
+def _peer_retryable(error) -> bool:
+    """True when a request failed only because of HOW the peer was addressed."""
+    if isinstance(error, (ValueError, TypeError)):
+        return True
+    return type(error).__name__ in _PEER_RETRY_CLASSES
+
+
+# v2.46 delete read-back. Presence is read from the chat's OWN history: a
+# multi-id messages.getMessages call is never trusted, because with a list of
+# ids Telegram can answer "empty" for ids a single-id read still returns (seen
+# live on the 777000 chat), which would be reported as a clean delete.
+_PRESENCE_WINDOW = 100  # newest messages read back after a delete
+_PRESENCE_SINGLE_MAX = 12  # ids below that window are verified one by one
+
 # Telegram's official SpamBot. Every /spamcheck conversation with it is wiped
 # by clear_spambot_chat() once the check completed.
 SPAMBOT_USERNAME = "spambot"
@@ -403,11 +432,17 @@ class TelethonAdapter:
 
     async def service_messages(self, offset_id=0, limit=50) -> list[ServiceEvent]:
         # The only monitored peer is Telegram's official service user.
+        # v2.46: the explicit input peer is tried FIRST. Resolving the bare ID
+        # through Telethon's entity cache can fall back to getDialogs, and one
+        # undecodable dialog row there failed this read as a whole.
+        from telethon.tl.types import InputPeerUser
         try:
+            messages = await call_once(self, self.client.get_messages, InputPeerUser(SERVICE_USER_ID, 0),
+                                       limit=limit, offset_id=offset_id)
+        except Exception as error:
+            if not _peer_retryable(error):
+                raise
             messages = await call_once(self, self.client.get_messages, SERVICE_USER_ID, limit=limit, offset_id=offset_id)
-        except ValueError:
-            from telethon.tl.types import InputPeerUser
-            messages = await call_once(self, self.client.get_messages, InputPeerUser(SERVICE_USER_ID, 0), limit=limit, offset_id=offset_id)
         return [ServiceEvent(int(m.id), timestamp(m.date), classify_service_text(getattr(m, "message", None)),
                              bool(getattr(m, "out", False))) for m in messages
                 if int(getattr(m, "chat_id", SERVICE_USER_ID) or 0) == SERVICE_USER_ID]
@@ -418,8 +453,17 @@ class TelethonAdapter:
         dialog row). Read-only; only used to bound a recovery read."""
         from telethon import functions
         from telethon.tl.types import InputDialogPeer, InputPeerUser
-        result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
-            peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
+        try:
+            result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
+                peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
+        except Exception as error:
+            if type(error).__name__ != "TypeNotFoundError":
+                raise
+            # v2.46: a dialog row this build cannot decode must not block the
+            # recovery read; one plain history message gives the same bound.
+            messages = await call_once(self, self.client.get_messages,
+                                       InputPeerUser(SERVICE_USER_ID, 0), limit=1)
+            return max((int(getattr(m, "id", 0) or 0) for m in (messages or [])), default=0)
         dialogs = getattr(result, "dialogs", None) or []
         return max((int(getattr(d, "top_message", 0) or 0) for d in dialogs), default=0)
 
@@ -428,12 +472,14 @@ class TelethonAdapter:
         not exist. Read-only. Lets the forwarder keep working when a single
         message carries an object this Telethon build cannot decode."""
         ids = [int(message_id)]
+        from telethon.tl.types import InputPeerUser
         try:
-            messages = await call_once(self, self.client.get_messages, SERVICE_USER_ID, ids=ids)
-        except ValueError:
-            from telethon.tl.types import InputPeerUser
             messages = await call_once(
                 self, self.client.get_messages, InputPeerUser(SERVICE_USER_ID, 0), ids=ids)
+        except Exception as error:
+            if not _peer_retryable(error):
+                raise
+            messages = await call_once(self, self.client.get_messages, SERVICE_USER_ID, ids=ids)
         found = messages if isinstance(messages, (list, tuple)) else [messages]
         for m in found:
             if m is None or type(m).__name__ == "MessageEmpty":
@@ -463,19 +509,92 @@ class TelethonAdapter:
         return [int(getattr(m, "id", 0) or 0) for m in delivered]
 
     async def delete_target_messages(self, username: str, message_ids: list[int]) -> int:
-        """Delete THIS account's own forwarded copies in the target chat (both sides)."""
+        """Delete THIS account's own forwarded copies in the target chat (both sides).
+
+        v2.46: returns Telegram's OWN deleted count. The server answers 0
+        without an error when it refuses, so the result must never be assumed.
+        """
         ids = [int(i) for i in message_ids]
         if not ids:
             return 0
         try:
-            await call_once(self, self.client.delete_messages, username, ids)
+            result = await call_once(self, self.client.delete_messages, username, ids)
         except ValueError:
             # First contact may precede any cache entry (like a reconnect),
             # matching service_messages: resolve the target peer explicitly
             # and retry the same deletion once instead of failing it.
             entity = await call_once(self, self.client.get_input_entity, username)
-            await call_once(self, self.client.delete_messages, entity, ids)
-        return len(ids)
+            result = await call_once(self, self.client.delete_messages, entity, ids)
+        count = getattr(result, "pts_count", None)
+        return count if isinstance(count, int) and not isinstance(count, bool) else len(ids)
+
+    async def _ids_still_present(self, peer, ids: list[int]) -> list[int]:
+        """Which of these ids the server still shows in this chat.
+
+        v2.46: read from the chat's own history (see _PRESENCE_WINDOW). An id
+        above the newest visible message, or inside the window but absent, is
+        gone; only ids below the window need a single-id read.
+        """
+        wanted = {int(i) for i in ids}
+        window = list(await call_once(self, self.client.get_messages, peer,
+                                      limit=_PRESENCE_WINDOW) or [])
+        seen = {int(getattr(m, "id", 0) or 0) for m in window}
+        if not window:
+            return []  # the chat shows nothing at all
+        present = set(wanted & seen)
+        older = sorted(i for i in wanted - seen if i < min(seen))
+        if len(older) > _PRESENCE_SINGLE_MAX:
+            log.warning("Delete read-back: %s id(s) lie below the history window and were not "
+                        "verified one by one; they are reported as still present",
+                        len(older) - _PRESENCE_SINGLE_MAX)
+            present.update(older[_PRESENCE_SINGLE_MAX:])
+            older = older[:_PRESENCE_SINGLE_MAX]
+        for mid in older:
+            one = await call_once(self, self.client.get_messages, peer, ids=mid)
+            if one is not None and type(one).__name__ != "MessageEmpty":
+                present.add(mid)
+        return [i for i in ids if i in present]
+
+    async def _foreign_below(self, peer, max_id: int) -> bool:
+        """True when the OTHER side still has a message with id <= max_id here."""
+        messages = await call_once(self, self.client.get_messages, peer, limit=50)
+        return any(int(getattr(m, "id", 0) or 0) <= max_id and not getattr(m, "out", False)
+                   for m in (messages or []))
+
+    async def _purge(self, peer, ids: list[int], *, only_own: bool, protect=()) -> list[int]:
+        """Delete for BOTH sides and return the ids the server still keeps.
+
+        v2.46: messages.deleteMessages can leave a messageActionHistoryClear
+        marker in place of the newest message when a delete would empty the
+        chat, and it answers 0 without an error for official security notices.
+        messages.deleteHistory(revoke) removes what is deletable up to the
+        highest id and leaves no marker; anything above it is untouched.
+
+        ``protect`` lists ids that must survive (queued, not yet forwarded):
+        the history step is skipped when one of them lies at or below the
+        highest id, because a history wipe takes everything up to that id.
+        """
+        from telethon import functions
+        protect = [int(i) for i in protect]
+        await call_once(self, self.client.delete_messages, peer, ids)
+        left = await self._ids_still_present(peer, ids)
+        if not left:
+            return []
+        if protect and min(protect) <= max(ids):
+            return left  # never wipe a queued message that was not forwarded yet
+        if only_own and await self._foreign_below(peer, max(ids)):
+            return left  # never wipe what the other side wrote in this chat
+        await call_once(self, self.client, functions.messages.DeleteHistoryRequest(
+            peer=peer, max_id=max(ids), just_clear=False, revoke=True))
+        return await self._ids_still_present(peer, ids)
+
+    async def purge_target_messages(self, username: str, message_ids: list[int], protect=()) -> list[int]:
+        """Forward-target copies: delete for both sides, return what is left."""
+        ids = [int(i) for i in message_ids]
+        if not ids:
+            return []
+        entity = await call_once(self, self.client.get_input_entity, username)
+        return await self._purge(entity, ids, only_own=True, protect=protect)
 
     async def fetch_service_texts(self, message_ids: list[int]) -> dict[int, str]:
         """Read the official-service message TEXT transiently (never stored)."""
@@ -487,16 +606,32 @@ class TelethonAdapter:
         return {int(m.id): (getattr(m, "message", "") or "") for m in msgs if m is not None}
 
     async def delete_service_messages(self, message_ids: list[int]) -> int:
-        """Delete THIS account's own official-service messages once they were handled."""
+        """Delete THIS account's handled official-service messages; Telegram's count.
+
+        v2.46: Telegram answers 0 (no error) for official security notices it
+        does not let a user delete, so the real count is returned.
+        """
         ids = [int(i) for i in message_ids]
         if not ids:
             return 0
+        from telethon.tl.types import InputPeerUser
         try:
-            await call_once(self, self.client.delete_messages, SERVICE_USER_ID, ids)
-        except ValueError:
-            from telethon.tl.types import InputPeerUser
-            await call_once(self, self.client.delete_messages, InputPeerUser(SERVICE_USER_ID, 0), ids)
-        return len(ids)
+            result = await call_once(self, self.client.delete_messages, InputPeerUser(SERVICE_USER_ID, 0), ids)
+        except Exception as error:
+            if not _peer_retryable(error):
+                raise
+            result = await call_once(self, self.client.delete_messages, SERVICE_USER_ID, ids)
+        count = getattr(result, "pts_count", None)
+        return count if isinstance(count, int) and not isinstance(count, bool) else len(ids)
+
+    async def purge_service_messages(self, message_ids: list[int], protect=()) -> list[int]:
+        """Official-service messages: delete for both sides, return what is left."""
+        ids = [int(i) for i in message_ids]
+        if not ids:
+            return []
+        from telethon.tl.types import InputPeerUser
+        return await self._purge(InputPeerUser(SERVICE_USER_ID, 0), ids, only_own=False,
+                                 protect=protect)
 
     async def clear_spambot_chat(self) -> int:
         """Delete the ENTIRE @SpamBot conversation for THIS account."""
@@ -790,8 +925,63 @@ class PyrogramAdapter:
         ids = [int(i) for i in message_ids]
         if not ids:
             return 0
-        await self.client.delete_messages(SERVICE_USER_ID, ids, revoke=True)
-        return len(ids)
+        result = await self.client.delete_messages(SERVICE_USER_ID, ids, revoke=True)
+        count = getattr(result, "pts_count", None)
+        return count if isinstance(count, int) and not isinstance(count, bool) else len(ids)
+
+    async def _ids_still_present(self, chat_id, ids: list[int]) -> list[int]:
+        """Which of these ids the server still shows in this chat (own history,
+        never a multi-id getMessages call - see _PRESENCE_WINDOW)."""
+        wanted = {int(i) for i in ids}
+        window = list(await self.client.get_messages(chat_id, limit=_PRESENCE_WINDOW) or [])
+        seen = {int(getattr(m, "id", 0) or 0) for m in window
+                if not getattr(m, "empty", False)}
+        if not window:
+            return []
+        present = set(wanted & seen)
+        older = sorted(i for i in wanted - seen if i < min(seen))
+        if len(older) > _PRESENCE_SINGLE_MAX:
+            log.warning("Delete read-back: %s id(s) lie below the history window and were not "
+                        "verified one by one; they are reported as still present",
+                        len(older) - _PRESENCE_SINGLE_MAX)
+            present.update(older[_PRESENCE_SINGLE_MAX:])
+            older = older[:_PRESENCE_SINGLE_MAX]
+        for mid in older:
+            one = await self.client.get_messages(chat_id, message_ids=mid)
+            if one is not None and not getattr(one, "empty", False):
+                present.add(mid)
+        return [i for i in ids if i in present]
+
+    async def _purge(self, chat_id, ids: list[int], *, only_own: bool, protect=()) -> list[int]:
+        from pyrogram import raw
+        protect = [int(i) for i in protect]
+        await self.client.delete_messages(chat_id, ids, revoke=True)
+        left = await self._ids_still_present(chat_id, ids)
+        if not left:
+            return []
+        if protect and min(protect) <= max(ids):
+            return left  # never wipe a queued message that was not forwarded yet
+        if only_own:
+            recent = await self.client.get_messages(chat_id, limit=50)
+            if any(int(getattr(m, "id", 0) or 0) <= max(ids) and not getattr(m, "outgoing", False)
+                   for m in (recent or [])):
+                return left
+        peer = await self.client.resolve_peer(chat_id)
+        await self.client.invoke(raw.functions.messages.DeleteHistory(
+            peer=peer, max_id=max(ids), just_clear=False, revoke=True))
+        return await self._ids_still_present(chat_id, ids)
+
+    async def purge_target_messages(self, username: str, message_ids: list[int], protect=()) -> list[int]:
+        ids = [int(i) for i in message_ids]
+        if not ids:
+            return []
+        return await self._purge(username, ids, only_own=True, protect=protect)
+
+    async def purge_service_messages(self, message_ids: list[int], protect=()) -> list[int]:
+        ids = [int(i) for i in message_ids]
+        if not ids:
+            return []
+        return await self._purge(SERVICE_USER_ID, ids, only_own=False, protect=protect)
 
     async def clear_spambot_chat(self) -> int:
         """Delete the ENTIRE @SpamBot conversation for THIS account."""

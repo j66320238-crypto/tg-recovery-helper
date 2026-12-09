@@ -660,7 +660,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                     NS(id=52, chat_id=9999, message=SENTINEL, date=date, out=False)]
         adapter.client = NS(get_messages=AsyncMock(return_value=messages))
         events = await adapter.service_messages(offset_id=60, limit=50)
-        adapter.client.get_messages.assert_awaited_once_with(777000, limit=50, offset_id=60)
+        # v2.46: the explicit official-service peer is addressed directly, so no
+        # entity-cache lookup (and no getDialogs round trip) can fail this read.
+        peer = adapter.client.get_messages.await_args.args[0]
+        self.assertEqual((peer.user_id, peer.access_hash), (777000, 0))
+        self.assertEqual(adapter.client.get_messages.await_args.kwargs,
+                         {"limit": 50, "offset_id": 60})
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].kind, "otp")
         self.assertNotIn("983761", repr(events))
@@ -670,9 +675,9 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         adapter = TelethonAdapter()
         adapter.client = NS(get_messages=AsyncMock(side_effect=[ValueError(SENTINEL), []]))
         self.assertEqual(await adapter.service_messages(), [])
-        peer = adapter.client.get_messages.await_args.args[0]
-        self.assertEqual(peer.user_id, 777000)
-        self.assertEqual(peer.access_hash, 0)
+        first, second = adapter.client.get_messages.await_args_list
+        self.assertEqual((first.args[0].user_id, first.args[0].access_hash), (777000, 0))
+        self.assertEqual(second.args[0], 777000)  # v2.46: the retry is the bare official ID
 
     async def test_pyrogram_adapter_reads_only_official_peer_and_discards_body(self):
         adapter = PyrogramAdapter()

@@ -57,6 +57,8 @@ MAX_UNREADABLE = 50  # v2.45l: undecodable service messages remembered per accou
 MAX_PROBE_IDS = 120  # v2.45l: most single-ID reads used to replace ONE failed paged read.
 PROBE_BUDGET = 60  # v2.45l: wall-clock cap (seconds) for that recovery read.
 UNREADABLE_TTL = 6 * 3600  # v2.45l: after this the normal paged read gets another chance.
+MAX_KEPT = 50  # v2.46: official notices Telegram refuses to delete, remembered per account.
+KEPT_RETRY_AFTER = 24 * 3600  # v2.46: one quiet retry a day, in case the protection is lifted.
 TARGET_RE = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}\Z")
 ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}\Z")
 log = logging.getLogger(__name__)
@@ -93,7 +95,8 @@ def forward_state(data: dict) -> dict:
                "forwarded", "dropped", "dropped_notified",
                "target_unblocked", "last_unblock_at", "otp_ids",
                "spam_hold", "spam_since", "spam_reason", "spam_reminded",
-               "unreadable", "unreadable_since", "unreadable_notified"}
+               "unreadable", "unreadable_since", "unreadable_notified",
+               "kept", "kept_at", "kept_notified"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SafeError("OTP-forward state is invalid. Restore its private backup.")
     state = {"initialized": False, "cursor": 0, "scan": {}, "pending": [], "last_check": 0,
@@ -102,7 +105,8 @@ def forward_state(data: dict) -> dict:
              "delivery_error": "", "forwarded": 0, "dropped": 0, "dropped_notified": 0,
              "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": [],
              "spam_hold": False, "spam_since": 0, "spam_reason": "", "spam_reminded": False,
-             "unreadable": [], "unreadable_since": 0, "unreadable_notified": []}
+             "unreadable": [], "unreadable_since": 0, "unreadable_notified": [],
+             "kept": [], "kept_at": 0, "kept_notified": []}
     state.update(copy.deepcopy(raw))
     if not isinstance(state["initialized"], bool):
         raise SafeError("Invalid OTP-forward baseline flag.")
@@ -111,7 +115,8 @@ def forward_state(data: dict) -> dict:
     for key in ("cursor", "last_check", "retry_at", "fwd_retry_at", "flood_strikes",
                 "last_msg_at",
                 "notify_retry_at", "forwarded", "dropped", "dropped_notified",
-                "target_unblocked", "last_unblock_at", "spam_since", "unreadable_since"):
+                "target_unblocked", "last_unblock_at", "spam_since", "unreadable_since",
+                "kept_at"):
         state[key] = number(state[key])
     for key in ("error", "error_notified", "delivery_error", "spam_reason"):
         value = state[key]
@@ -140,6 +145,11 @@ def forward_state(data: dict) -> dict:
         if not isinstance(value, list) or len(value) > MAX_UNREADABLE:
             raise SafeError("OTP-forward unreadable-message list is invalid.")
         state[key] = sorted({message_id(v) for v in value})
+    for key in ("kept", "kept_notified"):
+        value = state[key]
+        if not isinstance(value, list) or len(value) > MAX_KEPT:
+            raise SafeError("OTP-forward kept-message list is invalid.")
+        state[key] = sorted({message_id(v) for v in value})
     return state
 
 
@@ -163,6 +173,8 @@ class OtpForwarder:
                             "AuthKeyDuplicatedError", "AuthKeyUnregistered")
     RETRY_ATTEMPTS = 3  # v2.35: transient network errors no longer leave copies behind.
     RETRY_DELAY = 6  # Seconds between retry attempts of the delete tasks.
+    MAX_KEPT = MAX_KEPT  # v2.46: Telegram-refused notices remembered per account.
+    KEPT_RETRY_AFTER = KEPT_RETRY_AFTER  # v2.46: one quiet retry a day.
 
     def __init__(self, registry, controller, clock=time.time):
         self._dead_notified = {}
@@ -280,7 +292,9 @@ class OtpForwarder:
             raise SafeError("OTP-forward adapter cannot read a single service message.")
         known = set(state["unreadable"])
         found = 0
+        parsed = 0
         events = []
+        failed = []
         deadline = time.monotonic() + PROBE_BUDGET
         for mid in range(low + 1, high + 1):
             if time.monotonic() > deadline:
@@ -292,14 +306,23 @@ class OtpForwarder:
             except Exception as error:
                 if type(error).__name__ != "TypeNotFoundError":
                     raise
-                found += 1
-                known.add(mid)
-                log.warning("OTP-forward: one service message could not be decoded "
-                            "(unknown_type=%s); it is kept in place - not forwarded, "
-                            "not deleted", unknown_object_id(error) or "?")
+                failed.append((mid, error))
                 continue
+            parsed += 1
             if event is not None and event.message_id == mid and mid not in known:
                 events.append(event)
+        if failed and not parsed and len(failed) > 1:
+            # v2.46: NOTHING in this window could be read. That is a failed read
+            # (an unknown object outside the message bodies), not N bad messages:
+            # marking every ID unreadable would skip them for good and look
+            # healthy. Stay deferred, exactly as before v2.45l.
+            raise failed[-1][1]
+        for mid, error in failed:
+            found += 1
+            known.add(mid)
+            log.warning("OTP-forward: one service message could not be decoded "
+                        "(unknown_type=%s); it is kept in place - not forwarded, "
+                        "not deleted", unknown_object_id(error) or "?")
         state["unreadable"] = sorted(known)[-MAX_UNREADABLE:]
         if found and not state["unreadable_since"]:
             state["unreadable_since"] = int(self.clock())
@@ -431,7 +454,8 @@ class OtpForwarder:
                 if self.enabled(data) and (state["pending"] or
                                            (state["error"] and state["error"] != state["error_notified"]) or
                                            state["dropped"] != state["dropped_notified"] or
-                                           not set(state["unreadable"]) <= set(state["unreadable_notified"])):
+                                           not set(state["unreadable"]) <= set(state["unreadable_notified"]) or
+                                           not set(state["kept"]) <= set(state["kept_notified"])):
                     return True
             except Exception:
                 continue
@@ -550,28 +574,51 @@ class OtpForwarder:
     def _flag(self, name: str) -> bool:
         return bool(self.controller.reload().get(name, True))
 
-    def _schedule_otp_delete(self, account, adapter, username, target_ids):
+    def _schedule_otp_delete(self, account, adapter, username, target_ids, remove_chat=False):
         """v2.41: delete EVERY forwarded copy in the target chat after a short
         delay — login codes, password-reset notices, passkey alerts, every
-        official service message type. Nothing stays behind in @tgidsel."""
-        task = asyncio.create_task(self._auto_delete(account, adapter, username, target_ids),
+        official service message type. Nothing stays behind in @tgidsel.
+
+        v2.46: the chat itself is removed only AFTER the copies are verified
+        gone, because a deleted dialog hides whatever the other side still has."""
+        task = asyncio.create_task(self._auto_delete(account, adapter, username, target_ids, remove_chat),
                                    name="otp-forward-auto-delete")
         self._delete_tasks.add(task)
         task.add_done_callback(self._delete_tasks.discard)
 
-    async def _auto_delete(self, account, adapter, username, target_ids):
+    async def _purge_target(self, adapter, username, target_ids) -> int:
+        """Delete the target copies for BOTH sides; return how many are left."""
+        ids = [int(i) for i in target_ids]
+        if not ids:
+            return 0
+        purge = getattr(adapter, "purge_target_messages", None)
+        if callable(purge):
+            left = await asyncio.wait_for(purge(username, ids), RPC_TIMEOUT)
+            return len(left or [])
+        await asyncio.wait_for(adapter.delete_target_messages(username, ids), RPC_TIMEOUT)
+        return 0
+
+    async def _auto_delete(self, account, adapter, username, target_ids, remove_chat=False):
         for attempt in range(1, self.RETRY_ATTEMPTS + 1):
             try:
                 await asyncio.sleep(self.DELETE_AFTER if attempt == 1 else self.RETRY_DELAY)
-                await asyncio.wait_for(adapter.delete_target_messages(username, list(target_ids)), RPC_TIMEOUT)
-                log.info("Forwarded service-message copy deleted from the target chat; nothing stored")
-                return
+                left = await self._purge_target(adapter, username, target_ids)
+                if left:
+                    # v2.46: Telegram kept a copy (or a "history cleared" marker)
+                    # - never report a clean target chat that is not clean.
+                    log.warning("Forward-target cleanup: Telegram kept %s copied message(s) "
+                                "in the target chat", left)
+                else:
+                    log.info("Forwarded service-message copy deleted from the target chat; nothing stored")
+                break
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 if attempt >= self.RETRY_ATTEMPTS:
                     log.warning("OTP copy auto-delete deferred (%s); the copy stays in the target chat",
                                 type(error).__name__)
+        if remove_chat:
+            await self._auto_delete_chat(adapter, username)
 
     def _schedule_target_chat_delete(self, account, adapter, username):
         """Remove the forward-target chat itself, for BOTH sides, after a short delay."""
@@ -716,29 +763,52 @@ class OtpForwarder:
             await self._sent(account, state, batch, now)
         return otp_pairs, sent_pairs
 
+    async def _purge_service(self, adapter, ids, protect=()) -> list[int]:
+        """Delete official-service messages for both sides; return what is left.
+
+        ``protect`` = queued ids that were NOT forwarded yet: a history wipe
+        takes everything up to the highest id, so it must never reach them.
+        """
+        ids = [int(i) for i in ids]
+        if not ids:
+            return []
+        purge = getattr(adapter, "purge_service_messages", None)
+        if callable(purge):
+            left = await asyncio.wait_for(purge(ids, protect=list(protect)), RPC_TIMEOUT)
+            return [int(i) for i in (left or [])]
+        deleted = await asyncio.wait_for(adapter.delete_service_messages(ids), RPC_TIMEOUT)
+        return [] if int(deleted or 0) >= len(ids) else list(ids)
+
     async def _sweep_service_chat(self, account):
         """v2.31: keep the service chat EMPTY while the protection lock is ON.
 
-        Every arrived message that is not queued for forwarding is deleted
-        (queued ones are deleted by the confirmed-forward path after delivery),
-        and the chat is muted and archived exactly once per account. Every
-        step is best effort: a failure only logs and retries on a later sweep;
-        forwarding, the queue and the owner notice are never touched.
+        Every handled message that is not queued for forwarding is deleted
+        (queued ones are deleted by the confirmed-forward path after delivery)
+        — Telegram's notices AND this account's own leftovers, such as the
+        "history cleared" marker Telegram leaves when a delete empties the
+        chat. Ids Telegram refuses to delete (official security notices) are
+        remembered, reported once and not hammered again. The chat is muted
+        and archived exactly once per account. Every step is best effort: a
+        failure only logs and retries on a later sweep; forwarding, the queue
+        and the owner notice are never touched.
         """
         now = int(self.clock())
         if self._sweep_at.get(account.key, 0) > now:
-            return
+            return []
         self._sweep_at[account.key] = now + self.SERVICE_SWEEP_SECONDS
         state = forward_state(await _io(account.store.reload))
         if state["unreadable"]:
             # v2.45l: something in this chat could not be decoded, so it was
             # never queued or forwarded. Never delete what was not handled.
-            return
+            return []
         if state["retry_at"] > now:
             # v2.34: the forward check is in retry backoff, so it has not yet
             # had its chance to queue this arrival. Deleting now could destroy
             # a message that was never forwarded. Try again after the backoff.
-            return
+            return []
+        kept = set(state["kept"])
+        if kept and now - state["kept_at"] >= self.KEPT_RETRY_AFTER:
+            kept = set()  # v2.46: Telegram may lift the protection; one quiet retry a day.
         try:
             adapter = await account.sessions.ensure()
             events = await asyncio.wait_for(adapter.service_messages(limit=50), RPC_TIMEOUT)
@@ -747,19 +817,30 @@ class OtpForwarder:
             # forward and must survive the sweep exactly like queued ones.
             pending = set(state.get("pending", [])) | set(state.get("scan", {}).get("ids", []))
             ids = [e.message_id for e in events
-                   if not getattr(e, "outgoing", False) and e.message_id not in pending
+                   if e.message_id not in pending and e.message_id not in kept
                    and int(getattr(e, "date", 0)) <= now - self.SWEEP_MIN_AGE]
+            kept_now = []
             if ids:
-                await asyncio.wait_for(adapter.delete_service_messages(ids), RPC_TIMEOUT)
+                left = await self._purge_service(adapter, ids, protect=pending)
+                if left:
+                    state["kept"] = sorted(set(state["kept"]) | set(left))[-MAX_KEPT:]
+                    state["kept_at"] = now
+                    await _io(self._save, account, state)
+                    kept_now = list(left)
+                    log.warning("Service-chat sweep: Telegram kept %s official notice(s) in place "
+                                "for %s; they cannot be deleted and were already forwarded",
+                                len(left), getattr(account, "key", "?"))
             if not (await _io(account.store.reload)).get("service_chat_quieted"):
                 await asyncio.wait_for(adapter.mute_service_chat(), RPC_TIMEOUT)
                 await asyncio.wait_for(adapter.archive_service_chat(), RPC_TIMEOUT)
                 account.store.update(service_chat_quieted=True)
+            return kept_now
         except asyncio.CancelledError:
             raise
         except Exception as error:
             log.warning("Service-chat sweep deferred for %s (%s)",
                         getattr(account, "key", "?"), type(error).__name__)
+            return []
 
     async def flush_account(self, account, app):
         from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
@@ -786,12 +867,6 @@ class OtpForwarder:
                         username = forward_target(self.controller.reload())
                         otp_pairs, sent_pairs = await self._drain(account, adapter, username, state, now)
                         state = forward_state(await _io(account.store.reload))
-                        if sent_pairs and self._flag("otp_delete_after_forward"):
-                            # v2.41: the owner wants ZERO trace in the target chat,
-                            # so every delivered copy is deleted, not just the OTP
-                            # subset. The owner still receives the full text first.
-                            self._schedule_otp_delete(account, adapter, username,
-                                                      [tgt for _src, tgt in sent_pairs])
                         if sent_pairs and self._flag("otp_owner_full_text"):
                             await self._owner_full_text(app, account, adapter, sent_pairs,
                                                         frozenset(src for src, _tgt in otp_pairs))
@@ -800,20 +875,34 @@ class OtpForwarder:
                             # account's own service chat; a failure here is
                             # warn-only and never touches the queue or the flags.
                             try:
-                                await asyncio.wait_for(
-                                    adapter.delete_service_messages([src for src, _tgt in sent_pairs]),
-                                    RPC_TIMEOUT)
+                                left = await self._purge_service(
+                                    adapter, [src for src, _tgt in sent_pairs],
+                                    protect=set(state["pending"])
+                                    | set(state.get("scan", {}).get("ids", [])))
+                                if left:
+                                    # v2.46: official security notices Telegram does
+                                    # not let a user delete; the sweep remembers them.
+                                    log.info("Service-chat source cleanup: Telegram kept %s "
+                                             "official notice(s) in place", len(left))
                             except asyncio.CancelledError:
                                 raise
                             except Exception as cleanup_error:
                                 log.warning("Service-chat source cleanup deferred (%s)",
                                             type(cleanup_error).__name__)
                         chat_cleanup = getattr(adapter, "delete_target_chat", None)
-                        if sent_pairs and self._flag("otp_delete_target_chat_after_forward") \
-                                and callable(chat_cleanup):
-                            # v2.33: a few seconds later the forward-target chat is
-                            # removed from THIS account's own chat list only — the
+                        remove_chat = bool(sent_pairs and callable(chat_cleanup)
+                                           and self._flag("otp_delete_target_chat_after_forward"))
+                        if sent_pairs and self._flag("otp_delete_after_forward"):
+                            # v2.41: the owner wants ZERO trace in the target chat,
+                            # so every delivered copy is deleted, not just the OTP
+                            # subset. v2.33/v2.46: a few seconds later the copies are
+                            # deleted for both sides and only THEN the forward-target
+                            # chat is removed from THIS account's own chat list — the
                             # owner's own chat and its history stay untouched.
+                            self._schedule_otp_delete(account, adapter, username,
+                                                      [tgt for _src, tgt in sent_pairs],
+                                                      remove_chat=remove_chat)
+                        elif remove_chat:
                             self._schedule_target_chat_delete(account, adapter, username)
                         if not (await _io(account.store.reload)).get("target_chat_quieted"):
                             # v2.42: whenever the target chat reappears (a new forward
@@ -850,13 +939,17 @@ class OtpForwarder:
             if self._flag("service_auto_delete_when_locked") and locked(data):
                 # v2.31: while the protection lock is ON, the account's own
                 # service chat stays empty and Telegram is muted+archived once.
-                await self._sweep_service_chat(account)
+                if await self._sweep_service_chat(account):
+                    # v2.46: Telegram kept notices - the owner must be told.
+                    state = forward_state(await _io(account.store.reload))
             if state["notify_retry_at"] > int(self.clock()):
                 return
             fresh_unreadable = [i for i in state["unreadable"]
                                 if i not in set(state["unreadable_notified"])]
+            fresh_kept = [i for i in state["kept"] if i not in set(state["kept_notified"])]
             attention = bool((state["error"] and state["error"] != state["error_notified"]) or
-                             state["dropped"] != state["dropped_notified"] or fresh_unreadable)
+                             state["dropped"] != state["dropped_notified"] or fresh_unreadable
+                             or fresh_kept)
             if not attention:
                 return
             lines = ["OTP FORWARDING UPDATE", account.label()]
@@ -885,6 +978,11 @@ class OtpForwarder:
                 lines.append("Service messages Telegram sent in a format this app cannot read yet "
                              "(kept in place - not forwarded, not deleted): "
                              + ", ".join(str(i) for i in fresh_unreadable[-10:]))
+            if fresh_kept:
+                # v2.46: the truth about leftovers - Telegram itself keeps these.
+                lines.append("Telegram does not allow deleting these official notices in the "
+                             "service chat (already forwarded to you; they stay in place): "
+                             + ", ".join(str(i) for i in fresh_kept[-10:]))
             lines.append("Official messages waiting: " + str(len(state["pending"])))
             lines.append("Forwarded total: " + str(state["forwarded"]))
             lines.append("No message text, codes or links are stored or shown.")
@@ -896,7 +994,9 @@ class OtpForwarder:
                 state.update(error_notified=state["error"], dropped_notified=state["dropped"],
                              notify_retry_at=0, delivery_error="",
                              unreadable_notified=sorted(set(state["unreadable_notified"])
-                                                        | set(state["unreadable"]))[-MAX_UNREADABLE:])
+                                                        | set(state["unreadable"]))[-MAX_UNREADABLE:],
+                             kept_notified=sorted(set(state["kept_notified"])
+                                                  | set(state["kept"]))[-MAX_KEPT:])
                 await _io(self._save, account, state)
             except asyncio.CancelledError:
                 raise

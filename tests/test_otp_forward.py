@@ -606,7 +606,11 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.peer.user_id, SERVICE_USER_ID)
         event = await adapter.service_message_by_id(77)
         self.assertEqual((event.message_id, event.date, event.outgoing), (77, 1800000000, False))
-        client.get_messages.assert_awaited_once_with(SERVICE_USER_ID, ids=[77])
+        # v2.46: the explicit official-service peer comes first (no cache lookup).
+        self.assertEqual(client.get_messages.await_count, 1)
+        peer = client.get_messages.await_args.args[0]
+        self.assertEqual((peer.user_id, peer.access_hash), (SERVICE_USER_ID, 0))
+        self.assertEqual(client.get_messages.await_args.kwargs, {"ids": [77]})
 
     async def test_telethon_adapter_single_message_missing_or_empty_is_none(self):
         from sessions import TelethonAdapter
