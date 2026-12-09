@@ -327,14 +327,18 @@ def _dashboard_html() -> str:
             f'<div class="row">🧩 Unreadable: {unreadable} service msg — rakhi hui, '
             f'forward nahi, delete nahi</div>' if unreadable else "")
 
+        # v2.46.2: a saved job in Telegram's eligibility cooldown has no
+        # reset_until_date, so it used to fall through to "IDLE / —" - which
+        # reads as "nothing is scheduled" while the job is alive and requests
+        # the reset on its own the moment Telegram allows it.
+        cooldown_until = int(d.get("retry_at") or 0) if str(d.get("wait_kind") or "") == "cooldown" else 0
         if status == "waiting" and until > now:
-            reset_line = f"Reset: {_esc(_fmt_countdown(until, now))} baaki"
             reset_chip = ("amber", "RESET RUNNING")
+        elif status == "waiting" and cooldown_until > now:
+            reset_chip = ("amber", "RESET COOLDOWN")
         elif status == "done":
-            reset_line = "Reset: ho chuka ✓"
             reset_chip = ("green", "SAFE")
         else:
-            reset_line = "Reset: —"
             reset_chip = ("gray", "IDLE")
 
         if hold:
@@ -371,9 +375,14 @@ def _dashboard_html() -> str:
                 dev_line = f"{devices} baaki"
         else:
             dev_line = "— (lock off)"
+        countdown_label = "Reset countdown"
         if status == "waiting" and until > now:
             live_attr = f' data-until="{until}"'
             countdown_html = f'<span class="cd"{live_attr}>{_esc(_fmt_countdown(until, now))}</span>'
+        elif status == "waiting" and cooldown_until > now:
+            countdown_label = "Reset cooldown (Telegram)"
+            live_attr = f' data-until="{cooldown_until}"'
+            countdown_html = f'<span class="cd"{live_attr}>{_esc(_fmt_countdown(cooldown_until, now))}</span>'
         else:
             countdown_html = "—"
         cards.append(f"""
@@ -381,7 +390,7 @@ def _dashboard_html() -> str:
         <div class="top"><span class="name">{_esc(label)}</span>
           <span class="chip {state_chip[0]}">{state_chip[1]}</span></div>
         <div class="chiprow"><span class="chip {reset_chip[0]}">{reset_chip[1]}</span></div>
-        <div class="row big">Reset countdown: {countdown_html}</div>
+        <div class="row big">{countdown_label}: {countdown_html}</div>
         <div class="row">📩 Last OTP msg: {last_msg_line}</div>
         <div class="row">📱 Devices (baaki): {dev_line}</div>
         <div class="row">➡️ Forward kiye (total): {forwarded}</div>
@@ -479,6 +488,13 @@ def _safe_status_payload() -> dict:
                 "label": str(d.get("label") or ""),
                 "reset_status": str(d.get("reset_status") or ""),
                 "phase": str(d.get("phase") or ""),
+                # v2.46.2: deadlines and the last error CLASS only (no values),
+                # so a saved reset job can be verified without the bot chat.
+                "reset_wait_kind": str(d.get("wait_kind") or ""),
+                "reset_until": int(d.get("reset_until_date") or 0),
+                "reset_retry_at": (int(d.get("retry_at") or 0)
+                                   if str(d.get("wait_kind") or "") == "cooldown" else 0),
+                "reset_error": str(d.get("last_error_code") or ""),
                 "lock": bool(d.get("protection_lock_enabled", True)),
                 "fwd_enabled": bool(d.get("otp_forward_enabled", True)),
                 "fwd_error": str(st.get("error") or ""),

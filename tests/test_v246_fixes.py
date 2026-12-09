@@ -19,8 +19,10 @@ Offline and synthetic: no login code is requested, no live account is touched.
 from __future__ import annotations
 
 import asyncio
+import json
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -512,6 +514,70 @@ class DedupePerAccountTests(unittest.TestCase):
         for i in range(f.MAX_KEYS + 5):
             f.filter(logging.LogRecord("x", logging.WARNING, "p", 1, "line %s", (i,), None))
         self.assertLessEqual(len(f._last), f.MAX_KEYS)
+
+
+# --------------------------------------------------------------------------- reset display
+class ResetDisplayTests(unittest.TestCase):
+    """v2.46.2: a saved reset job in Telegram's eligibility cooldown must not
+    look like 'nothing is scheduled' on the dashboard."""
+
+    def _root(self, cfg):
+        root = Path(tempfile.mkdtemp())
+        (root / "accounts" / "acct1").mkdir(parents=True)
+        (root / "config.json").write_text(json.dumps({"profiles": ["acct1"]}), encoding="utf-8")
+        base = {"label": "Account 9", "otp_forward_state": {"pending": [], "forwarded": 7},
+                "protection_state": {"initialized": True, "other_devices": 0,
+                                     "last_check": int(time.time())}}
+        base.update(cfg)
+        (root / "accounts" / "acct1" / "config.json").write_text(json.dumps(base), encoding="utf-8")
+        return root
+
+    def _render(self, cfg):
+        import render_entry
+        root = self._root(cfg)
+        old = render_entry.ROOT
+        render_entry.ROOT = root
+        try:
+            return render_entry._dashboard_html()
+        finally:
+            render_entry.ROOT = old
+
+    def test_cooldown_job_is_not_shown_as_idle(self):
+        html = self._render({"reset_status": "waiting", "phase": "cooldown", "wait_kind": "cooldown",
+                             "retry_at": int(time.time()) + 3 * 86400, "reset_until_date": 0})
+        self.assertIn("RESET COOLDOWN", html)
+        self.assertNotIn(">IDLE<", html)
+        self.assertIn("Reset cooldown (Telegram)", html)
+        self.assertIn("2d ", html)
+
+    def test_running_done_and_idle_are_unchanged(self):
+        self.assertIn("RESET RUNNING", self._render(
+            {"reset_status": "waiting", "phase": "waiting", "wait_kind": "reset",
+             "reset_until_date": int(time.time()) + 3600}))
+        self.assertIn("SAFE", self._render({"reset_status": "done", "phase": "done"}))
+        self.assertIn(">IDLE<", self._render({"reset_status": "", "phase": ""}))
+
+    def test_expired_cooldown_is_not_promised_as_a_countdown(self):
+        html = self._render({"reset_status": "waiting", "phase": "cooldown", "wait_kind": "cooldown",
+                             "retry_at": int(time.time()) - 60, "reset_until_date": 0})
+        self.assertNotIn("RESET COOLDOWN", html)
+
+    def test_status_payload_exposes_reset_deadlines_and_error_class_only(self):
+        import render_entry
+        root = self._root({"reset_status": "waiting", "phase": "cooldown", "wait_kind": "cooldown",
+                           "retry_at": 123, "reset_until_date": 0, "last_error_code": "FloodWaitError",
+                           "pending_new_password": "SECRET", "owner_phone": "+919699014190"})
+        old = render_entry.ROOT
+        render_entry.ROOT = root
+        try:
+            payload = render_entry._safe_status_payload()
+        finally:
+            render_entry.ROOT = old
+        acc = payload["accounts"][0]
+        self.assertEqual((acc["reset_wait_kind"], acc["reset_retry_at"], acc["reset_until"],
+                          acc["reset_error"]), ("cooldown", 123, 0, "FloodWaitError"))
+        self.assertNotIn("SECRET", json.dumps(payload))
+        self.assertNotIn("919699014190", json.dumps(payload))
 
 
 # --------------------------------------------------------------------------- state
