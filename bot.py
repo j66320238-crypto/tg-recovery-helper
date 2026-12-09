@@ -2354,12 +2354,19 @@ def _log_handler(root: Path | None = None) -> logging.Handler:
 
 
 class _DedupeFilter(logging.Filter):
-    """v2.45: identical warnings (same logger + same message template) used to
-    repeat every cycle while a session stays terminated ("… deferred
-    (SafeError)"). The state handling is unchanged; only the repeat noise
-    inside a 120s window is suppressed so real changes stay visible."""
+    """v2.45: identical warnings (same logger + same line) used to repeat every
+    cycle while a session stays terminated ("… deferred (SafeError)"). The state
+    handling is unchanged; only the repeat noise inside a 120s window is
+    suppressed so real changes stay visible.
+
+    v2.46: the key is the RENDERED line, not the message template. Keying on the
+    template hid every account after the first one when several accounts produced
+    the same warning in the same window (e.g. "Service-chat sweep: Telegram kept
+    N notice(s) in place for <account>"), which made the log look like only one
+    account was affected."""
 
     WINDOW = 120.0
+    MAX_KEYS = 2000  # rendered lines include ids/class names; keep the map bounded
 
     def __init__(self) -> None:
         super().__init__()
@@ -2368,8 +2375,14 @@ class _DedupeFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno < logging.WARNING:
             return True
-        key = (record.name, record.levelno, record.msg)
+        try:
+            line = record.getMessage()
+        except Exception:  # a malformed record must never break the caller
+            line = str(record.msg)
+        key = (record.name, record.levelno, line)
         now = time.monotonic()
+        if len(self._last) >= self.MAX_KEYS:
+            self._last.clear()
         last = self._last.get(key)
         self._last[key] = now
         return last is None or (now - last) >= self.WINDOW

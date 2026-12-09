@@ -490,6 +490,30 @@ class ClassifyTests(unittest.TestCase):
         self.assertNotIn("983761", repr(classify_service_text(SENTINEL)))
 
 
+# --------------------------------------------------------------------------- log
+class DedupePerAccountTests(unittest.TestCase):
+    def test_same_template_different_account_is_not_dropped(self):
+        import logging
+        template = "Service-chat sweep: Telegram kept %s official notice(s) in place for %s"
+        f = bot._DedupeFilter()
+        a = logging.LogRecord("otp_forward", logging.WARNING, "p", 1, template,
+                              (9, "379120cb3d2d"), None)
+        b = logging.LogRecord("otp_forward", logging.WARNING, "p", 1, template,
+                              (3, "79b07933176b"), None)
+        c = logging.LogRecord("otp_forward", logging.WARNING, "p", 1, template,
+                              (9, "379120cb3d2d"), None)
+        self.assertTrue(f.filter(a))
+        self.assertTrue(f.filter(b), "a second account's warning is a different event")
+        self.assertFalse(f.filter(c), "the same rendered line is still suppressed")
+
+    def test_map_stays_bounded(self):
+        import logging
+        f = bot._DedupeFilter()
+        for i in range(f.MAX_KEYS + 5):
+            f.filter(logging.LogRecord("x", logging.WARNING, "p", 1, "line %s", (i,), None))
+        self.assertLessEqual(len(f._last), f.MAX_KEYS)
+
+
 # --------------------------------------------------------------------------- state
 class StateTests(unittest.TestCase):
     def test_kept_fields_round_trip(self):
