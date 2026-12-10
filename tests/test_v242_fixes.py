@@ -199,20 +199,27 @@ class SweepScanIdsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_in_progress_scan_ids_survive_the_sweep(self):
         # A backlog scan collected id 70 (older than SWEEP_MIN_AGE) but has not
-        # finished; the sweep must protect it exactly like a queued ID, while
-        # still deleting unqueued arrivals (id 71).
+        # finished; the sweep must protect it exactly like a queued ID. v2.47:
+        # nothing above the cursor was seen by a completed check yet, so the
+        # unqueued arrival 71 is not deleted either.
         self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 50,
                                            "scan": {"ids": [70], "high": 70}}})
         self.history.events = [ServiceEvent(70, self.now - 300, "otp"),
                                ServiceEvent(71, self.now - 300, "otp")]
         await self.forwarder._sweep_service_chat(self.a)
-        self.assertIn(71, self.history.deleted)
-        self.assertNotIn(70, self.history.deleted,
-                         "an in-scan arrival was never forwarded yet; deleting it loses the OTP")
+        self.assertEqual(self.history.deleted, [],
+                         "an arrival no completed check has seen is never deleted")
+        # The check completes (cursor 71, nothing queued): now both are leftovers.
+        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 71}})
+        self.forwarder._sweep_at = {}
+        await self.forwarder._sweep_service_chat(self.a)
+        self.assertEqual(self.history.deleted, [70, 71])
 
     async def test_queued_and_scan_ids_are_both_protected(self):
-        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 50, "pending": [70],
-                                           "scan": {"ids": [80], "high": 80}}})
+        # v2.47: the cursor covers every id here, so ONLY the queued/scan
+        # protections hold 70 and 80 back; 81 is an ordinary leftover.
+        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 81, "pending": [70],
+                                           "scan": {"ids": [80], "high": 81}}})
         self.history.events = [ServiceEvent(70, self.now - 300, "otp"),
                                ServiceEvent(80, self.now - 300, "otp"),
                                ServiceEvent(81, self.now - 300, "otp")]

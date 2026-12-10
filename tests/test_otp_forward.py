@@ -41,6 +41,10 @@ class PeerFloodError(Exception):
         super().__init__(reason)
 
 
+class YouBlockedUserError(Exception):
+    """Like telethon's 400 YOU_BLOCKED_USER: this account blocked the target."""
+
+
 class TypeNotFoundError(Exception):
     """Like telethon's TypeNotFoundError: Telegram sent an object this build
     cannot decode. Carries ONLY the 4-byte type ID, never message content."""
@@ -160,15 +164,196 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
                     {"flood_strikes": -1}, {"spam_hold": "yes"}, {"spam_reminded": 1},
                     {"spam_since": "x"}, {"spam_reason": "flood: 12"},
                     {"unreadable": ["x"]}, {"unreadable": list(range(60))},
-                    {"unreadable_notified": "yes"}, {"unreadable_since": "x"}):
+                    {"unreadable_notified": "yes"}, {"unreadable_since": "x"},
+                    {"held": ["x"]}, {"held": list(range(101))}, {"held_notified": "yes"},
+                    {"held": [0]}, {"held": "51"}):
             with self.subTest(bad=bad), self.assertRaises(SafeError):
                 forward_state({STATE_KEY: bad})
+
+    async def test_held_list_is_normalised(self):
+        state = forward_state({STATE_KEY: {"held": [5, 3, 3], "held_notified": True}})
+        self.assertEqual(state["held"], [3, 5])
+        self.assertTrue(state["held_notified"])
+        self.assertEqual(forward_state({})["held"], [])
 
     async def test_target_requires_valid_username(self):
         self.assertEqual(forward_target({TARGET_KEY: "@tgidsel"}), "@tgidsel")
         for bad in ("tgidsel", "@ab", "https://t.me/tgidsel", ""):
             with self.subTest(bad=bad), self.assertRaises(SafeError):
                 forward_target({TARGET_KEY: bad})
+
+    def spy_deletes(self):
+        """Record every target-side and service-side delete on the fake adapter."""
+        calls = NS(purged=[], chat_removed=[], service_deleted=[])
+
+        async def purge_target_messages(username, ids, protect=()):
+            calls.purged.append((username, list(ids)))
+            return []
+
+        async def delete_target_chat(username):
+            calls.chat_removed.append(username)
+            return True
+
+        async def purge_service_messages(ids, protect=()):
+            calls.service_deleted.append(list(ids))
+            return []
+
+        self.history.purge_target_messages = purge_target_messages
+        self.history.delete_target_chat = delete_target_chat
+        self.history.purge_service_messages = purge_service_messages
+        self.history.mute_service_chat = AsyncMock()
+        self.history.archive_service_chat = AsyncMock()
+        return calls
+
+    async def settle(self):
+        """Stop scheduled delete tasks before teardown."""
+        for task in list(self.forwarder._delete_tasks):
+            task.cancel()
+        if self.forwarder._delete_tasks:
+            await asyncio.gather(*list(self.forwarder._delete_tasks), return_exceptions=True)
+
+    # ---- v2.47: lock OFF -> nothing is deleted, arrivals are held ----
+
+    async def test_lock_off_holds_arrivals_and_forwards_them_when_the_lock_returns(self):
+        await self.baseline()
+        self.a.store.update(protection_lock_enabled=False)
+        await self.new_message(51)
+        st = self.state()
+        self.assertEqual(st["pending"], [])
+        self.assertEqual(st["held"], [51])
+        self.assertEqual(st["cursor"], 51)
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [])  # nothing goes out while OFF
+        notice = self.app.bot.send_message.await_args.args[1]
+        self.assertIn("lock was OFF", notice)
+        self.assertIn("not forwarded, not deleted", notice)
+        self.assertTrue(self.state()["held_notified"])
+        self.a.store.update(protection_lock_enabled=True)
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [("@tgidsel", [51])])
+        st = self.state()
+        self.assertEqual(st["held"], [])
+        self.assertEqual(st["pending"], [])
+        self.assertEqual(st["forwarded"], 1)
+        self.assertFalse(st["held_notified"])
+        await self.settle()
+
+    async def test_scheduled_target_delete_never_runs_while_the_lock_is_off(self):
+        await self.baseline()
+        calls = self.spy_deletes()
+        self.forwarder.DELETE_AFTER = 0.01
+        self.forwarder.LOCK_OFF_WAIT = 0.05
+        self.forwarder.LOCK_OFF_POLL = 0.01
+        await self.new_message(51)
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [("@tgidsel", [51])])
+        self.a.store.update(protection_lock_enabled=False)  # OFF right after the forward
+        await asyncio.gather(*list(self.forwarder._delete_tasks))
+        self.assertEqual(calls.purged, [])
+        self.assertEqual(calls.chat_removed, [])
+        self.a.store.update(protection_lock_enabled=True)
+        await self.new_message(52)
+        await self.forwarder.flush_account(self.a, self.app)
+        await asyncio.gather(*list(self.forwarder._delete_tasks))
+        self.assertEqual(calls.purged, [("@tgidsel", [900052])])
+        self.assertEqual(calls.chat_removed, ["@tgidsel"])
+
+    async def test_scheduled_target_delete_runs_when_the_lock_returns_on(self):
+        await self.baseline()
+        calls = self.spy_deletes()
+        self.forwarder.DELETE_AFTER = 0.01
+        self.forwarder.LOCK_OFF_WAIT = 5
+        self.forwarder.LOCK_OFF_POLL = 0.01
+        await self.new_message(51)
+        await self.forwarder.flush_account(self.a, self.app)
+        self.a.store.update(protection_lock_enabled=False)
+
+        async def relock():
+            await asyncio.sleep(0.05)
+            self.a.store.update(protection_lock_enabled=True)
+
+        await asyncio.gather(relock(), *list(self.forwarder._delete_tasks))
+        self.assertEqual(calls.purged, [("@tgidsel", [900051])])
+        self.assertEqual(calls.chat_removed, ["@tgidsel"])
+
+    async def test_lock_turned_off_during_the_forward_stops_every_delete(self):
+        await self.baseline()
+        calls = self.spy_deletes()
+        self.forwarder.DELETE_AFTER = 0.01
+        self.forwarder.LOCK_OFF_WAIT = 0.05
+        self.forwarder.LOCK_OFF_POLL = 0.01
+        original = self.history.forward_service_messages
+
+        async def forward_then_unlock(target, message_ids):
+            result = await original(target, message_ids)
+            self.a.store.update(protection_lock_enabled=False)  # mid-flight, like /unlock
+            return result
+
+        self.history.forward_service_messages = forward_then_unlock
+        await self.new_message(51)
+        await self.forwarder.flush_account(self.a, self.app)
+        self.assertEqual(self.history.forwarded, [("@tgidsel", [51])])
+        self.assertEqual(calls.service_deleted, [])  # no source cleanup, no sweep
+        await asyncio.gather(*list(self.forwarder._delete_tasks))
+        self.assertEqual(calls.purged, [])
+        self.assertEqual(calls.chat_removed, [])
+
+    async def test_sweep_never_deletes_unseen_or_held_messages(self):
+        await self.baseline()  # cursor 50
+        calls = self.spy_deletes()
+        self.now[0] += 600  # everything is old enough for the sweep
+        self.history.events.append(ServiceEvent(51, self.now[0] - 300, "otp", False))
+        await self.forwarder._sweep_service_chat(self.a)
+        self.assertEqual(calls.service_deleted, [[50]])  # 51 was not seen by a check yet
+        self.a.store.update(protection_lock_enabled=False)
+        await self.forwarder.poll_account(self.a)
+        self.assertEqual(self.state()["held"], [51])
+        self.a.store.update(protection_lock_enabled=True)
+        self.forwarder._sweep_at = {}
+        await self.forwarder._sweep_service_chat(self.a)
+        self.assertEqual(calls.service_deleted[-1], [50])  # held 51 survives
+        self.assertNotIn(51, calls.service_deleted[-1])
+
+    async def test_blocked_target_is_lifted_once_then_the_queue_waits(self):
+        await self.baseline()
+        self.history.forward_error = YouBlockedUserError("blocked")
+        self.history.unblock_bot_target = AsyncMock(return_value=True)
+        self.forwarder.DELETE_AFTER = 0.01
+        await self.new_message(51)
+        await self.forwarder.flush_account(self.a, self.app)
+        self.history.unblock_bot_target.assert_awaited_once_with("@tgidsel")
+        st = self.state()
+        self.assertEqual(st["pending"], [51])  # nothing lost
+        self.assertEqual(st["error"], "YouBlockedUserError")
+        self.assertGreater(st["fwd_retry_at"], self.now[0])
+        self.assertEqual(st["target_unblocked"], 1)
+        self.assertEqual(self.history.forwarded, [])  # one retry, no loop
+        notice = self.app.bot.send_message.await_args.args[1]
+        self.assertIn("YouBlockedUserError", notice)
+        self.assertIn("A block between this account", notice)
+        self.assertNotIn(SENTINEL, notice)
+        queued = self.a.store.reload().get("notices", [])
+        self.assertTrue(any("TARGET WAS BLOCKED" in n for n in queued))
+        await self.settle()
+
+    async def test_real_block_class_names_are_recognised(self):
+        for name in ("YouBlockedUserError", "UserIsBlockedError", "UserBlockedError",
+                     "UserIsBlockedBotError", "YouBlockedBotError", "UserBotBlockedError"):
+            with self.subTest(name=name):
+                self.assertTrue(self.forwarder._is_target_blocked(type(name, (Exception,), {})()))
+        for name in ("MessageIdInvalidError", "FloodWaitError", "TypeNotFoundError", "SafeError"):
+            with self.subTest(name=name):
+                self.assertFalse(self.forwarder._is_target_blocked(type(name, (Exception,), {})()))
+
+    async def test_owner_notice_explains_common_error_classes(self):
+        from otp_forward import explain_error
+        self.assertIn("A block between this account", explain_error("YouBlockedUserError"))
+        self.assertIn("newer format", explain_error("TypeNotFoundError"))
+        self.assertIn("rate limit", explain_error("FloodWaitError"))
+        self.assertIn("connection", explain_error("NetworkError"))
+        self.assertIn("session", explain_error("AuthKeyUnregisteredError"))
+        self.assertEqual(explain_error("SomethingBrandNewError"), "")
+        self.assertNotIn(SENTINEL, explain_error("SomethingBrandNewError"))
 
     # ---- baseline, queueing and forwarding ----
 

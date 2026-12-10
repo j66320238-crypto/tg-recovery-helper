@@ -87,6 +87,26 @@ def unknown_object_id(error) -> str:
     return ""
 
 
+def explain_error(name: str) -> str:
+    """v2.47: one plain line for the owner - a bare class name is cryptic."""
+    low = str(name or "").lower()
+    if "blocked" in low:
+        return ("A block between this account and the forward target stopped the forward. The bot "
+                "lifts the block once through this account's own session and retries. If you "
+                "blocked the target on purpose, turn this account's forwarding OFF in /otpfwd.")
+    if "typenotfound" in low:
+        return ("Telegram sent data in a newer format than this app can read. It retries by "
+                "itself; nothing is lost and nothing is deleted.")
+    if "flood" in low or "slowmode" in low or "wait" in low:
+        return "Telegram's rate limit is on; it retries by itself after the wait."
+    if any(token in low for token in ("network", "timeout", "connection", "serverclosed",
+                                      "oserror", "temporary", "brokenpipe", "reset")):
+        return "Temporary connection problem; it retries by itself."
+    if "authkey" in low or "sessionrevoked" in low or "sessionexpired" in low:
+        return "This account's session is no longer valid; add a fresh session file with /addaccount."
+    return ""
+
+
 def forward_state(data: dict) -> dict:
     raw = data.get(STATE_KEY, {})
     allowed = {"initialized", "cursor", "scan", "pending", "last_check", "retry_at",
@@ -96,7 +116,8 @@ def forward_state(data: dict) -> dict:
                "target_unblocked", "last_unblock_at", "otp_ids",
                "spam_hold", "spam_since", "spam_reason", "spam_reminded",
                "unreadable", "unreadable_since", "unreadable_notified",
-               "kept", "kept_at", "kept_notified"}
+               "kept", "kept_at", "kept_notified",
+               "held", "held_notified"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SafeError("OTP-forward state is invalid. Restore its private backup.")
     state = {"initialized": False, "cursor": 0, "scan": {}, "pending": [], "last_check": 0,
@@ -106,12 +127,15 @@ def forward_state(data: dict) -> dict:
              "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": [],
              "spam_hold": False, "spam_since": 0, "spam_reason": "", "spam_reminded": False,
              "unreadable": [], "unreadable_since": 0, "unreadable_notified": [],
-             "kept": [], "kept_at": 0, "kept_notified": []}
+             "kept": [], "kept_at": 0, "kept_notified": [],
+             "held": [], "held_notified": False}
     state.update(copy.deepcopy(raw))
     if not isinstance(state["initialized"], bool):
         raise SafeError("Invalid OTP-forward baseline flag.")
     if not isinstance(state["spam_hold"], bool) or not isinstance(state["spam_reminded"], bool):
         raise SafeError("Invalid OTP-forward spam-hold flag.")
+    if not isinstance(state["held_notified"], bool):
+        raise SafeError("Invalid OTP-forward held flag.")
     for key in ("cursor", "last_check", "retry_at", "fwd_retry_at", "flood_strikes",
                 "last_msg_at",
                 "notify_retry_at", "forwarded", "dropped", "dropped_notified",
@@ -150,6 +174,10 @@ def forward_state(data: dict) -> dict:
         if not isinstance(value, list) or len(value) > MAX_KEPT:
             raise SafeError("OTP-forward kept-message list is invalid.")
         state[key] = sorted({message_id(v) for v in value})
+    held = state["held"]
+    if not isinstance(held, list) or len(held) > MAX_PENDING:
+        raise SafeError("OTP-forward held-message list is invalid.")
+    state["held"] = sorted({message_id(v) for v in held})
     return state
 
 
@@ -173,6 +201,8 @@ class OtpForwarder:
                             "AuthKeyDuplicatedError", "AuthKeyUnregistered")
     RETRY_ATTEMPTS = 3  # v2.35: transient network errors no longer leave copies behind.
     RETRY_DELAY = 6  # Seconds between retry attempts of the delete tasks.
+    LOCK_OFF_WAIT = 300  # v2.47: a scheduled cleanup waits this long for the lock to return ON.
+    LOCK_OFF_POLL = 5  # v2.47: how often it re-reads the lock while waiting.
     MAX_KEPT = MAX_KEPT  # v2.46: Telegram-refused notices remembered per account.
     KEPT_RETRY_AFTER = KEPT_RETRY_AFTER  # v2.46: one quiet retry a day.
 
@@ -182,6 +212,7 @@ class OtpForwarder:
         self.on_login = None
         self._delete_tasks = set()
         self._sweep_at = {}
+        self._unblock_notified = set()  # v2.47: one owner notice per account and process.
 
     def enabled(self, data=None) -> bool:
         return bool(self.controller.reload().get(ENABLED_KEY, True) and
@@ -189,6 +220,42 @@ class OtpForwarder:
 
     def _save(self, account, state):
         account.store.update(**{STATE_KEY: forward_state({STATE_KEY: state})})
+
+    async def _lock_on(self, account) -> bool:
+        """v2.47: FRESH lock read. The owner can turn the lock OFF at any moment
+        (the guard does not wait for a running cycle), so a switch read at the
+        start of a cycle can be stale by the time anything is forwarded or
+        deleted. An unreadable switch means "do nothing this cycle"."""
+        try:
+            return locked(await _io(account.store.reload))
+        except (OSError, SafeError):
+            return False
+
+    async def _wait_for_lock(self, account) -> bool:
+        """v2.47: a scheduled cleanup found the lock OFF. Nothing may be deleted
+        while it is OFF, so wait (bounded) until the owner turns it ON again."""
+        deadline = time.monotonic() + self.LOCK_OFF_WAIT
+        while True:
+            await asyncio.sleep(self.LOCK_OFF_POLL)
+            if await self._lock_on(account):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+
+    @staticmethod
+    def _release_held(state) -> bool:
+        """v2.47: the lock is ON again - what arrived while it was OFF joins the
+        queue (oldest first). Anything that does not fit stays held, so it is
+        never deleted before it was forwarded."""
+        if not state["held"]:
+            return False
+        room = MAX_PENDING - len(state["pending"])
+        if room > 0:
+            state["pending"] = state["pending"] + state["held"][:room]
+            state["held"] = state["held"][room:]
+        if not state["held"]:
+            state["held_notified"] = False
+        return True
 
     @staticmethod
     def _calm_flood(error) -> bool:
@@ -239,9 +306,9 @@ class OtpForwarder:
                 _repeat_log.pop(stale_sig, None)
         if now - _repeat_log.get(signature, 0) >= 900:
             detail = unknown_object_id(error)  # v2.45l: type ID only, never content
-            log.warning("OTP-forward %s deferred (%s%s); no text or values logged",
-                        "delivery" if delivery else "check", type(error).__name__,
-                        (" unknown_type=" + detail) if detail else "")
+            log.warning("OTP-forward %s deferred for %s (%s%s); no text or values logged",
+                        "delivery" if delivery else "check", getattr(account, "key", "?"),
+                        type(error).__name__, (" unknown_type=" + detail) if detail else "")
             _repeat_log[signature] = now
 
     async def _read_page(self, adapter, state, offset: int, limit: int):
@@ -402,6 +469,19 @@ class OtpForwarder:
                                 state["dropped"] += len(merged) - MAX_PENDING
                                 merged = merged[-MAX_PENDING:]
                             state["pending"] = merged
+                        elif new_ids:
+                            # v2.47: the lock is OFF, so nothing is forwarded and
+                            # nothing is deleted. These arrivals are HELD (never
+                            # dropped) and join the queue when the lock is ON again.
+                            merged = list(state["held"])
+                            for mid in new_ids:
+                                if mid not in merged and mid not in state["pending"]:
+                                    merged.append(mid)
+                            merged = sorted(set(merged))
+                            if len(merged) > MAX_PENDING:
+                                state["dropped"] += len(merged) - MAX_PENDING
+                                merged = merged[-MAX_PENDING:]
+                            state["held"] = merged
                         # A healthy read may clear a reported error, but the notified
                         # class stays: a still-failing flush must not re-notify every cycle.
                         self._clear_reported_error(state, now)
@@ -455,7 +535,8 @@ class OtpForwarder:
                                            (state["error"] and state["error"] != state["error_notified"]) or
                                            state["dropped"] != state["dropped_notified"] or
                                            not set(state["unreadable"]) <= set(state["unreadable_notified"]) or
-                                           not set(state["kept"]) <= set(state["kept_notified"])):
+                                           not set(state["kept"]) <= set(state["kept_notified"]) or
+                                           (state["held"] and not state["held_notified"])):
                     return True
             except Exception:
                 continue
@@ -557,18 +638,41 @@ class OtpForwarder:
                    ("MessageIdInvalid", "MsgIdInvalid", "MessageIdsEmpty"))
 
     def _is_target_blocked(self, error) -> bool:
-        """The forward target blocked this account's session (bot-facing block)."""
+        """Either side blocked the other.
+
+        v2.47: the old list held only bot-specific names that Telethon 1.46 does
+        not even define, so a real block (YouBlockedUserError / UserIsBlockedError
+        / UserBlockedError, Pyrogram USER_IS_BLOCKED / YOU_BLOCKED_USER) was never
+        recognised and the queue just sat behind a cryptic error."""
         name = type(error).__name__.lower()
-        return any(token in name for token in ("userisblockedbot", "userbotblocked", "youblockedbot"))
+        return any(token in name for token in
+                   ("userisblocked", "userbotblocked", "youblockeduser", "youblockedbot",
+                    "userblocked"))
 
     async def _unblock_target(self, account, adapter, username, state, now):
-        """The target blocked this session: unblock it once via this session,
-        note it durably, and keep the queue for the next cycle."""
+        """A block stopped the forward: lift it once via this session, note it
+        durably, tell the owner once, and keep the queue for the retry."""
         state["target_unblocked"] = state.get("target_unblocked", 0) + 1
         state["last_unblock_at"] = now
         await _io(self._save, account, state)
+        if account.key not in self._unblock_notified:
+            self._unblock_notified.add(account.key)
+            try:
+                label = account.label()
+            except Exception:
+                label = account.key
+            try:
+                await _io(account.store.queue,
+                          "OTP FORWARDING - TARGET WAS BLOCKED\n" + label
+                          + "\n\nA block between this account and the forward target stopped the "
+                            "forward. The bot lifted the block through this account's own session and "
+                            "retries; the message is still queued and nothing was lost. If you blocked "
+                            "the target on purpose, turn this account's forwarding OFF in /otpfwd.")
+            except (OSError, SafeError):
+                pass
         lifted = await asyncio.wait_for(adapter.unblock_bot_target(username), RPC_TIMEOUT)
-        log.info("Forward target was blocked; unblock attempted (%s); queue kept", bool(lifted))
+        log.info("Forward target was blocked for %s; unblock attempted (%s); queue kept",
+                 account.key, bool(lifted))
         await asyncio.sleep(2)  # Give Telegram a moment to apply the change.
 
     def _flag(self, name: str) -> bool:
@@ -602,6 +706,10 @@ class OtpForwarder:
         for attempt in range(1, self.RETRY_ATTEMPTS + 1):
             try:
                 await asyncio.sleep(self.DELETE_AFTER if attempt == 1 else self.RETRY_DELAY)
+                if not await self._lock_on(account) and not await self._wait_for_lock(account):
+                    log.info("Forward-target cleanup skipped for %s: the protection lock stayed OFF; "
+                             "the copy stays in the target chat", getattr(account, "key", "?"))
+                    return
                 left = await self._purge_target(adapter, username, target_ids)
                 if left:
                     # v2.46: Telegram kept a copy (or a "history cleared" marker)
@@ -615,22 +723,26 @@ class OtpForwarder:
                 raise
             except Exception as error:
                 if attempt >= self.RETRY_ATTEMPTS:
-                    log.warning("OTP copy auto-delete deferred (%s); the copy stays in the target chat",
-                                type(error).__name__)
+                    log.warning("OTP copy auto-delete deferred for %s (%s); the copy stays in the target chat",
+                                getattr(account, "key", "?"), type(error).__name__)
         if remove_chat:
-            await self._auto_delete_chat(adapter, username)
+            await self._auto_delete_chat(account, adapter, username)
 
     def _schedule_target_chat_delete(self, account, adapter, username):
         """Remove the forward-target chat itself, for BOTH sides, after a short delay."""
-        task = asyncio.create_task(self._auto_delete_chat(adapter, username),
+        task = asyncio.create_task(self._auto_delete_chat(account, adapter, username),
                                    name="otp-forward-chat-delete")
         self._delete_tasks.add(task)
         task.add_done_callback(self._delete_tasks.discard)
 
-    async def _auto_delete_chat(self, adapter, username):
+    async def _auto_delete_chat(self, account, adapter, username):
         for attempt in range(1, self.RETRY_ATTEMPTS + 1):
             try:
                 await asyncio.sleep(self.DELETE_AFTER if attempt == 1 else self.RETRY_DELAY)
+                if not await self._lock_on(account) and not await self._wait_for_lock(account):
+                    log.info("Forward-target chat removal skipped for %s: the protection lock stayed OFF",
+                             getattr(account, "key", "?"))
+                    return
                 await asyncio.wait_for(adapter.delete_target_chat(username), RPC_TIMEOUT)
                 log.info("Forward-target chat removed from this account's chat list; "
                          "the owner's own chat is untouched")
@@ -639,7 +751,8 @@ class OtpForwarder:
                 raise
             except Exception as error:
                 if attempt >= self.RETRY_ATTEMPTS:
-                    log.warning("Forward-target chat removal deferred (%s)", type(error).__name__)
+                    log.warning("Forward-target chat removal deferred for %s (%s)",
+                                getattr(account, "key", "?"), type(error).__name__)
 
     @staticmethod
     def _split_for_telegram(text: str, limit: int = 3800) -> list:
@@ -711,6 +824,7 @@ class OtpForwarder:
         auto-delete and the owner's full-text notice for all of them.
         """
         otp_pairs, sent_pairs = [], []
+        unblocked = False  # v2.47: ONE unblock attempt per drain - never loop on a block.
         while state["pending"] and state["fwd_retry_at"] <= now and not state["spam_hold"]:
             batch = state["pending"][:BATCH]
             try:
@@ -724,7 +838,8 @@ class OtpForwarder:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                if self._is_target_blocked(error):
+                if self._is_target_blocked(error) and not unblocked:
+                    unblocked = True
                     try:
                         await self._unblock_target(account, adapter, username, state, now)
                         continue  # Retry this batch after unblocking.
@@ -816,20 +931,34 @@ class OtpForwarder:
             # the scan completes; those arrivals are still waiting for their
             # forward and must survive the sweep exactly like queued ones.
             pending = set(state.get("pending", [])) | set(state.get("scan", {}).get("ids", []))
+            held = set(state.get("held", []))
+            # v2.47: never delete what was not handled. Ids above the cursor were
+            # not seen by a completed forward check yet; held ids arrived while
+            # the lock was OFF and are still waiting for it to return ON.
             ids = [e.message_id for e in events
                    if e.message_id not in pending and e.message_id not in kept
+                   and e.message_id not in held and e.message_id <= state["cursor"]
                    and int(getattr(e, "date", 0)) <= now - self.SWEEP_MIN_AGE]
             kept_now = []
             if ids:
-                left = await self._purge_service(adapter, ids, protect=pending)
+                if not await self._lock_on(account):
+                    return []  # v2.47: the lock went OFF in the meantime - delete nothing.
+                left = await self._purge_service(adapter, ids, protect=pending | held)
                 if left:
+                    # v2.47: only a NEW refusal is a warning. The once-a-day quiet
+                    # retry of notices the owner already heard about is not an error.
+                    fresh_kept = [i for i in left if i not in state["kept"]]
                     state["kept"] = sorted(set(state["kept"]) | set(left))[-MAX_KEPT:]
                     state["kept_at"] = now
                     await _io(self._save, account, state)
                     kept_now = list(left)
-                    log.warning("Service-chat sweep: Telegram kept %s official notice(s) in place "
-                                "for %s; they cannot be deleted and were already forwarded",
-                                len(left), getattr(account, "key", "?"))
+                    if fresh_kept:
+                        log.warning("Service-chat sweep: Telegram kept %s official notice(s) in place "
+                                    "for %s; they cannot be deleted and were already forwarded",
+                                    len(left), getattr(account, "key", "?"))
+                    else:
+                        log.info("Service-chat sweep: Telegram still keeps %s already-reported "
+                                 "notice(s) for %s; nothing new", len(left), getattr(account, "key", "?"))
             if not (await _io(account.store.reload)).get("service_chat_quieted"):
                 await asyncio.wait_for(adapter.mute_service_chat(), RPC_TIMEOUT)
                 await asyncio.wait_for(adapter.archive_service_chat(), RPC_TIMEOUT)
@@ -841,6 +970,29 @@ class OtpForwarder:
             log.warning("Service-chat sweep deferred for %s (%s)",
                         getattr(account, "key", "?"), type(error).__name__)
             return []
+
+    async def _cleanup_source(self, account, adapter, sent_pairs, state) -> None:
+        """Delete the just-forwarded messages from THIS account's own service
+        chat. v2.47: nothing is deleted once the lock is OFF; a failure here is
+        warn-only and never touches the queue or the flags."""
+        if not await self._lock_on(account):
+            log.info("Service-chat source cleanup skipped for %s: the protection lock is OFF; "
+                     "the messages stay in the service chat", getattr(account, "key", "?"))
+            return
+        try:
+            left = await self._purge_service(
+                adapter, [src for src, _tgt in sent_pairs],
+                protect=set(state["pending"]) | set(state.get("scan", {}).get("ids", []))
+                | set(state.get("held", [])))
+            if left:
+                # v2.46: official security notices Telegram does not let a user
+                # delete; the sweep remembers them.
+                log.info("Service-chat source cleanup: Telegram kept %s "
+                         "official notice(s) in place", len(left))
+        except asyncio.CancelledError:
+            raise
+        except Exception as cleanup_error:
+            log.warning("Service-chat source cleanup deferred (%s)", type(cleanup_error).__name__)
 
     async def flush_account(self, account, app):
         from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
@@ -857,9 +1009,12 @@ class OtpForwarder:
             now = int(self.clock())
             if self._migrate_legacy_flood_hold(state, now):
                 await _io(self._save, account, state)
+            lock_on = await self._lock_on(account)  # v2.47: fresh - never act on a stale switch.
+            if lock_on and self._release_held(state):
+                await _io(self._save, account, state)
             if state["pending"] and state["fwd_retry_at"] <= now and not state["spam_hold"]:
                 try:
-                    if locked(data):
+                    if lock_on:
                         target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
                         adapter = await account.sessions.ensure()
                         if not account.sessions.me or int(account.sessions.me.id) != target:
@@ -874,21 +1029,8 @@ class OtpForwarder:
                             # v2.28: the handled message is deleted from THIS
                             # account's own service chat; a failure here is
                             # warn-only and never touches the queue or the flags.
-                            try:
-                                left = await self._purge_service(
-                                    adapter, [src for src, _tgt in sent_pairs],
-                                    protect=set(state["pending"])
-                                    | set(state.get("scan", {}).get("ids", [])))
-                                if left:
-                                    # v2.46: official security notices Telegram does
-                                    # not let a user delete; the sweep remembers them.
-                                    log.info("Service-chat source cleanup: Telegram kept %s "
-                                             "official notice(s) in place", len(left))
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as cleanup_error:
-                                log.warning("Service-chat source cleanup deferred (%s)",
-                                            type(cleanup_error).__name__)
+                            # v2.47: skipped the moment the lock is OFF.
+                            await self._cleanup_source(account, adapter, sent_pairs, state)
                         chat_cleanup = getattr(adapter, "delete_target_chat", None)
                         remove_chat = bool(sent_pairs and callable(chat_cleanup)
                                            and self._flag("otp_delete_target_chat_after_forward"))
@@ -936,7 +1078,7 @@ class OtpForwarder:
                     and now - state["spam_since"] >= self.SPAM_REMIND_AFTER:
                 if await self._spam_hold_reminder(account, app):
                     state["spam_reminded"] = True
-            if self._flag("service_auto_delete_when_locked") and locked(data):
+            if self._flag("service_auto_delete_when_locked") and await self._lock_on(account):
                 # v2.31: while the protection lock is ON, the account's own
                 # service chat stays empty and Telegram is muted+archived once.
                 if await self._sweep_service_chat(account):
@@ -949,7 +1091,7 @@ class OtpForwarder:
             fresh_kept = [i for i in state["kept"] if i not in set(state["kept_notified"])]
             attention = bool((state["error"] and state["error"] != state["error_notified"]) or
                              state["dropped"] != state["dropped_notified"] or fresh_unreadable
-                             or fresh_kept)
+                             or fresh_kept or (state["held"] and not state["held_notified"]))
             if not attention:
                 return
             lines = ["OTP FORWARDING UPDATE", account.label()]
@@ -968,6 +1110,11 @@ class OtpForwarder:
                     lines.append("Paused by a Telegram limit (" + state["error"] + ").")
                 else:
                     lines.append("Forwarding paused (" + state["error"] + ").")
+                # v2.47: what it means, in plain words. A spam hold never retries
+                # by itself, so it gets no "it retries" hint.
+                hint = "" if state["spam_hold"] else explain_error(state["error"])
+                if hint:
+                    lines.append(hint)
                 later = max(state["retry_at"], state["fwd_retry_at"])
                 if not state["spam_hold"] and later > int(self.clock()):
                     lines.append("Auto-retry no earlier than: " + stamp(later))
@@ -983,6 +1130,12 @@ class OtpForwarder:
                 lines.append("Telegram does not allow deleting these official notices in the "
                              "service chat (already forwarded to you; they stay in place): "
                              + ", ".join(str(i) for i in fresh_kept[-10:]))
+            if state["held"] and not state["held_notified"]:
+                lines.append("The protection lock was OFF, so " + str(len(state["held"]))
+                             + " official message(s) that arrived were kept in place: "
+                               "not forwarded, not deleted.")
+                lines.append("They are forwarded automatically when the lock is ON again "
+                             "(it returns ON by itself after the auto-relock timer, or with /lock).")
             lines.append("Official messages waiting: " + str(len(state["pending"])))
             lines.append("Forwarded total: " + str(state["forwarded"]))
             lines.append("No message text, codes or links are stored or shown.")
@@ -996,7 +1149,8 @@ class OtpForwarder:
                              unreadable_notified=sorted(set(state["unreadable_notified"])
                                                         | set(state["unreadable"]))[-MAX_UNREADABLE:],
                              kept_notified=sorted(set(state["kept_notified"])
-                                                  | set(state["kept"]))[-MAX_KEPT:])
+                                                  | set(state["kept"]))[-MAX_KEPT:],
+                             held_notified=bool(state["held"]))
                 await _io(self._save, account, state)
             except asyncio.CancelledError:
                 raise
@@ -1205,6 +1359,8 @@ def otp_screen(registry, controller, *, key=None, page=0):
                          + " | Dropped: " + str(state["dropped"]))
                 if int(state.get("target_unblocked") or 0):
                     stats += " | Auto-unblocks: " + str(state["target_unblocked"])
+                if state.get("held"):
+                    stats += " | Held (lock was OFF): " + str(len(state["held"]))
                 if state["error"]:
                     stats += " | Last pause: " + state["error"]
                 if state["spam_hold"]:
@@ -1243,7 +1399,8 @@ def otp_screen(registry, controller, *, key=None, page=0):
              [Button("Refresh", callback_data=(f"acct:{key}:otpfwd" if key else f"otpfwd:page:{page}")),
               Button("My IDs", callback_data="myids")],
              [Button("Protection lock", callback_data="protection")]]
-    lines.append("If the target ever blocks an account, forwarding auto-unblocks it through that account's own session and retries — the counter above shows how often it happened.")
+    lines.append("If either side ever blocks the other, forwarding lifts the block once through that account's own session and retries — the counter above shows how often it happened.")
+    lines.append("While an account's lock is OFF nothing is forwarded and nothing is deleted; messages that arrive are held and forwarded when the lock is ON again.")
     lines.append("Retry all paused skips spam-held accounts: those need the per-account Retry now.")
     lines.append("Changing these switches never touches saved reset jobs, sessions or the protection lock.")
     return "\n".join(lines), Markup(rows)

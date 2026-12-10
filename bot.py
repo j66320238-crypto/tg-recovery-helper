@@ -45,7 +45,7 @@ from sessions import MAX_SESSION_BYTES, account_identity, client_is_up, phone_di
 from storage import ProcessLock, SafeError, Store, private_mode, write_stats
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.45"
+VERSION = "2.47"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -2198,7 +2198,9 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    log.warning("Handler failed (%s); no raw input or exception values logged", type(context.error).__name__)
+    kind = "callback" if getattr(update, "callback_query", None) else "message"
+    log.warning("Handler failed (%s.%s) while handling a %s; no raw input or exception values logged",
+                type(context.error).__module__, type(context.error).__name__, kind)
     if isinstance(update, Update):
         try:
             if await allowed(update, context): await reply(update, context, public_error(context.error))

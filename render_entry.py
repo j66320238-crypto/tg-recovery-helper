@@ -508,6 +508,7 @@ def _safe_status_payload() -> dict:
                 "fwd_unreadable": len(st.get("unreadable") or []),
                 # v2.46: official notices Telegram refuses to delete (kept in place).
                 "fwd_kept": len(st.get("kept") or []),
+                "fwd_held": len(st.get("held") or []),
                 "spam_hold": bool(st.get("spam_hold") or False),
                 "spam_since": int(st.get("spam_since") or 0),
                 "spam_reason": str(st.get("spam_reason") or ""),

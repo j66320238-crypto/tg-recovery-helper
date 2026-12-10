@@ -313,7 +313,9 @@ class SweepKeptTests(unittest.IsolatedAsyncioTestCase):
         self.a.sessions.ensure = AsyncMock(return_value=self.history)
         self.forwarder = OtpForwarder(self.rt.registry, self.controller, clock=lambda: self.now[0])
         self.app = NS(bot=NS(send_message=AsyncMock()))
-        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 50}})
+        # v2.47: the sweep only deletes what a completed forward check has seen
+        # (id <= cursor), so these leftovers sit below a cursor of 80.
+        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 80}})
 
     async def asyncTearDown(self):
         await self.rt.registry.close()
@@ -332,7 +334,7 @@ class SweepKeptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state()["kept"], [])
 
     async def test_queued_and_fresh_arrivals_are_never_purged(self):
-        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 50, "pending": [70]}})
+        self.a.store.update(**{STATE_KEY: {"initialized": True, "cursor": 80, "pending": [70]}})
         self.history.events = [ServiceEvent(70, self.now[0] - 300, "otp", False),
                                ServiceEvent(71, self.now[0] - 10, "otp", False),
                                ServiceEvent(72, self.now[0] - 300, "otp", False)]
