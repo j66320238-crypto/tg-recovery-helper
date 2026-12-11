@@ -252,6 +252,67 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.data["reset_status"], "waiting")
         self.assertTrue(self.store.data["pending_new_password"])
 
+    async def test_cancel_with_dead_session_clears_local_job_and_says_reset_not_declined(self):
+        # v2.48: a session Telegram refuses can never decline its pending reset.
+        await self.start_wait()
+
+        class DeadSessions:
+            async def ensure(self):
+                raise SafeError("This Telethon session is not logged in. Provide a valid existing session of your own account.")
+
+        engine = RecoveryEngine(self.store, DeadSessions(), self.vault, lambda: self.now)
+        text = await engine.cancel()
+        self.assertEqual(self.store.data["reset_status"], "cancelled")
+        self.assertEqual(self.store.data["pending_new_password"], "")
+        self.assertEqual(self.store.data["next_attempt_at"], 0)
+        self.assertEqual(self.adapter.decline_calls, 0)  # Telegram was never asked; nothing is claimed.
+        self.assertIn("could NOT be declined", text)
+        self.assertIn("Telegram will still finish it around", text)
+
+    async def test_cancel_with_unreachable_session_keeps_job(self):
+        await self.start_wait()
+
+        class FlakySessions:
+            async def ensure(self):
+                raise ConnectionError("network down")
+
+        engine = RecoveryEngine(self.store, FlakySessions(), self.vault, lambda: self.now)
+        with self.assertRaises(ConnectionError): await engine.cancel()
+        self.assertEqual(self.store.data["reset_status"], "waiting")
+        self.assertTrue(self.store.data["pending_new_password"])
+
+    async def test_cancel_with_revoked_session_clears_local_job(self):
+        await self.start_wait()
+
+        class RevokedSessions:
+            async def ensure(self):
+                raise type("SessionRevokedError", (Exception,), {})("revoked")
+
+        engine = RecoveryEngine(self.store, RevokedSessions(), self.vault, lambda: self.now)
+        text = await engine.cancel()
+        self.assertEqual(self.store.data["reset_status"], "cancelled")
+        self.assertIn("could NOT be declined", text)
+
+
+class SessionDeadTests(unittest.TestCase):
+    def test_only_a_real_refusal_counts_as_a_dead_session(self):
+        from sessions import session_is_dead
+
+        class AuthKeyUnregisteredError(Exception): pass
+        class SessionRevokedError(Exception): pass
+        class SessionPasswordNeededError(Exception): pass
+        class FloodWaitError(Exception): pass
+
+        self.assertTrue(session_is_dead(SafeError("This Telethon session is not logged in. Provide a valid existing session.")))
+        self.assertTrue(session_is_dead(AuthKeyUnregisteredError()))
+        self.assertTrue(session_is_dead(SessionRevokedError()))
+        self.assertFalse(session_is_dead(ConnectionError("dropped")))
+        self.assertFalse(session_is_dead(TimeoutError()))
+        self.assertFalse(session_is_dead(FloodWaitError()))
+        self.assertFalse(session_is_dead(SessionPasswordNeededError()))
+        self.assertFalse(session_is_dead(SafeError("API credentials are missing or invalid.")))
+        self.assertFalse(session_is_dead(SafeError("The account connection dropped.")))
+
 
 class StorageTests(unittest.TestCase):
     def test_corrupt_json_fails_closed(self):

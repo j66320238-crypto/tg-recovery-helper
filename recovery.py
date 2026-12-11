@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from sessions import account_identity, public_error, retry_seconds
+from sessions import account_identity, public_error, retry_seconds, session_is_dead
 from storage import SafeError, Store, Vault
 
 log = logging.getLogger(__name__)
@@ -372,7 +372,24 @@ class RecoveryEngine:
             data = self.store.reload()
             if not data["registered"] or not int(data.get("account_user_id") or 0):
                 raise SafeError("Verify this account with /verify before cancelling a Telegram reset.")
-            adapter = await self.sessions.ensure()
+            try:
+                adapter = await self.sessions.ensure()
+            except Exception as error:
+                if not session_is_dead(error):
+                    raise
+                # v2.48: a session Telegram refuses can never decline its pending reset, so
+                # /cancel failed forever and the profile could not be removed. Only the LOCAL
+                # job is cleared; the server side is reported as untouched, never as cancelled.
+                until = int(data.get("reset_until_date") or 0)
+                self.store.update(
+                    reset_status="cancelled", phase="cancelled", reset_until_date=0,
+                    reset_started_at=0, retry_at=0, next_attempt_at=0, wait_kind="",
+                    pending_new_password="", pending_hint="", password_apply_status="not_started", last_error_code="",
+                )
+                log.info("Owner cancelled local recovery work; the session is not logged in, so any Telegram reset was NOT declined")
+                return ("Local job cancelled. IMPORTANT: this session is not logged in, so Telegram's pending password "
+                        "reset could NOT be declined" + (f" - Telegram will still finish it around {when(until)}" if until else "")
+                        + ". This bot will not manage this account's password any more.")
             info = await asyncio.wait_for(adapter.info(), timeout=40)
             if info.pending_reset_date:
                 try:

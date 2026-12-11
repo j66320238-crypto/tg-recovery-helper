@@ -45,7 +45,7 @@ from sessions import MAX_SESSION_BYTES, account_identity, client_is_up, phone_di
 from storage import ProcessLock, SafeError, Store, private_mode, write_stats
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.47"
+VERSION = "2.48"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
