@@ -498,6 +498,10 @@ def _safe_status_payload() -> dict:
                 "lock": bool(d.get("protection_lock_enabled", True)),
                 "fwd_enabled": bool(d.get("otp_forward_enabled", True)),
                 "fwd_error": str(st.get("error") or ""),
+                # v2.49: the exact 4-byte type ID of the last object this build
+                # could not decode (a type identifier only) and when it was seen.
+                "fwd_unknown_type": str(st.get("unknown_type") or ""),
+                "fwd_unknown_type_at": int(st.get("unknown_type_at") or 0),
                 "fwd_pending": len(st.get("pending") or []),
                 "fwd_total": int(st.get("forwarded") or 0),
                 "fwd_retry_at": int(st.get("fwd_retry_at") or 0),

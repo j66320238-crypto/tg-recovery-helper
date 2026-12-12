@@ -26,9 +26,12 @@ from login_email import LoginEmailCode, LoginEmailReceipt
 
 log = logging.getLogger(__name__)
 
-# v2.46: Telegram still sends dialog#d58a08c6, which Telethon 1.46 cannot decode.
-# Registering it keeps getDialogs / getPeerDialogs (and Telethon's own entity
-# fallback) from failing the whole response. Idempotent; see tlcompat.py.
+# v2.46/v2.49: Telegram sometimes answers with OLD-layer constructors that
+# Telethon 1.46 cannot decode: dialog#d58a08c6 / #a8edd0f5, and the message
+# list envelopes messagesSlice#3a54685e / #762b263d and messages#8c718e87.
+# Registering them keeps getDialogs / getPeerDialogs / getHistory /
+# getMessages (and Telethon's own entity fallback) from failing the whole
+# response. Idempotent; see tlcompat.py.
 try:
     import tlcompat as _tlcompat
 

@@ -45,7 +45,7 @@ from sessions import MAX_SESSION_BYTES, account_identity, client_is_up, phone_di
 from storage import ProcessLock, SafeError, Store, private_mode, write_stats
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.48"
+VERSION = "2.49"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -2278,6 +2278,14 @@ async def on_startup(app: Application):
     rt.host_task = _spawn("host-sync-and-rotation", lambda: rt.host_worker(app))
     rt.email_task = _spawn("login-email-status-baseline", rt.email_status_baseline, forever=False)
     log.info("Multi-account bot v%s initialized; a due reset is applied on time; this session is kept", VERSION)
+    try:
+        # v2.49: Telegram sometimes answers with OLD-layer constructors; the
+        # shim must be active in THIS process or every read fails to decode.
+        import tlcompat
+
+        log.info("Legacy Telegram constructor shim: %s", tlcompat.summary())
+    except Exception as error:
+        log.warning("Legacy constructor shim status unavailable (%s)", type(error).__name__)
 
 
 async def on_stop(app: Application):

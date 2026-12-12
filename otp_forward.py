@@ -61,6 +61,8 @@ MAX_KEPT = 50  # v2.46: official notices Telegram refuses to delete, remembered 
 KEPT_RETRY_AFTER = 24 * 3600  # v2.46: one quiet retry a day, in case the protection is lifted.
 TARGET_RE = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}\Z")
 ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}\Z")
+# v2.49: the one 4-byte type ID this build could not decode, as unknown_object_id() prints it.
+UNKNOWN_TYPE = re.compile(r"0x[0-9a-f]{8}\Z")
 log = logging.getLogger(__name__)
 _repeat_log = {}
 
@@ -117,12 +119,14 @@ def forward_state(data: dict) -> dict:
                "spam_hold", "spam_since", "spam_reason", "spam_reminded",
                "unreadable", "unreadable_since", "unreadable_notified",
                "kept", "kept_at", "kept_notified",
-               "held", "held_notified"}
+               "held", "held_notified",
+               "unknown_type", "unknown_type_at"}
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SafeError("OTP-forward state is invalid. Restore its private backup.")
     state = {"initialized": False, "cursor": 0, "scan": {}, "pending": [], "last_check": 0,
              "retry_at": 0, "fwd_retry_at": 0, "flood_strikes": 0, "last_msg_at": 0,
              "error": "", "error_notified": "", "notify_retry_at": 0,
+             "unknown_type": "", "unknown_type_at": 0,
              "delivery_error": "", "forwarded": 0, "dropped": 0, "dropped_notified": 0,
              "target_unblocked": 0, "last_unblock_at": 0, "otp_ids": [],
              "spam_hold": False, "spam_since": 0, "spam_reason": "", "spam_reminded": False,
@@ -140,12 +144,16 @@ def forward_state(data: dict) -> dict:
                 "last_msg_at",
                 "notify_retry_at", "forwarded", "dropped", "dropped_notified",
                 "target_unblocked", "last_unblock_at", "spam_since", "unreadable_since",
-                "kept_at"):
+                "kept_at", "unknown_type_at"):
         state[key] = number(state[key])
     for key in ("error", "error_notified", "delivery_error", "spam_reason"):
         value = state[key]
         if not isinstance(value, str) or (value and not ERROR_CLASS.match(value)):
             raise SafeError("Invalid OTP-forward error metadata.")
+    # v2.49: last undecodable type ID (a type identifier only, never content).
+    value = state["unknown_type"]
+    if not isinstance(value, str) or (value and not UNKNOWN_TYPE.match(value)):
+        raise SafeError("Invalid OTP-forward unknown-type metadata.")
     scan = state["scan"]
     if not isinstance(scan, dict) or set(scan) - {"offset", "high", "ids"}:
         raise SafeError("OTP-forward scan metadata is invalid.")
@@ -268,6 +276,13 @@ class OtpForwarder:
         try:
             state = forward_state(await _io(account.store.reload))
             now = int(self.clock())
+            detail = unknown_object_id(error)
+            if detail:
+                # v2.49: keep the EXACT 4-byte type ID (and when it was seen)
+                # so the private status shows WHICH object this build could not
+                # decode. The log tail masks digits; a type ID is not content.
+                state["unknown_type"] = detail
+                state["unknown_type_at"] = now
             if delivery:
                 state["notify_retry_at"] = now + retry_delay(error)
                 state["delivery_error"] = type(error).__name__[:80]
@@ -1363,6 +1378,8 @@ def otp_screen(registry, controller, *, key=None, page=0):
                     stats += " | Held (lock was OFF): " + str(len(state["held"]))
                 if state["error"]:
                     stats += " | Last pause: " + state["error"]
+                if state["unknown_type"]:
+                    stats += " | Last undecodable object: " + state["unknown_type"]
                 if state["spam_hold"]:
                     stats += " | SPAM HOLD (no forwarding)"
             except SafeError:
