@@ -1,0 +1,384 @@
+"""v2.50: /boost - owner-only Premium boost (join -> boost -> leave), fake clients only.
+
+No test touches the network or a real session: every Telegram call is answered
+by FakeClient, which records the requests and keeps a tiny in-memory state.
+"""
+import datetime
+import logging
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+import bot
+import chat_boost
+from chat_boost import BoostResult, boost_account, format_report, parse_target
+from storage import SafeError, Store
+from telethon.errors import FloodWaitError, UserNotParticipantError
+
+TARGET = ("username", "Redactexdx")
+INVITE = ("invite", "1VsKPVziAVlmMDc9")
+
+
+class ChatInviteRequest:
+    """Only the class NAME matters: boost_account skips such chats."""
+
+
+def days(offset):
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=offset)
+
+
+def slot(number, peer=None, cooldown=None):
+    return NS(slot=number, peer=peer, cooldown_until_date=cooldown)
+
+
+def used(number, chat_id, cooldown=None):
+    return slot(number, peer=NS(channel_id=chat_id), cooldown=cooldown)
+
+
+class FakeClient:
+    def __init__(self, *, premium=True, slots=(), chats=(), member=False, apply_error=None,
+                 flood_wait=0, target_id=555, invite=None):
+        self.premium = premium
+        self.slots = list(slots)
+        self.chats = list(chats)
+        self.member = member
+        self.apply_error = apply_error
+        self.flood_wait = flood_wait
+        self.flooded = False
+        self.target_id = target_id
+        self.invite = invite
+        self.boosts = 0
+        self.calls = []
+        self.requests = []
+
+    async def get_me(self):
+        self.calls.append("get_me")
+        return NS(id=42, premium=self.premium)
+
+    async def get_entity(self, value):
+        self.calls.append("get_entity")
+        return NS(id=self.target_id, title="Redacted", access_hash=1)
+
+    async def get_input_entity(self, entity):
+        self.calls.append("get_input_entity")
+        return NS(channel_id=self.target_id, access_hash=1)
+
+    async def __call__(self, request):
+        name = type(request).__name__
+        self.calls.append(name)
+        self.requests.append(request)
+        if name == "GetParticipantRequest":
+            if self.member:
+                return NS()
+            raise UserNotParticipantError(request=None)
+        if name == "JoinChannelRequest":
+            self.member = True
+            return NS()
+        if name == "CheckChatInviteRequest":
+            return self.invite or NS(chat=NS(id=self.target_id, title="Redacted"))
+        if name == "ImportChatInviteRequest":
+            self.member = True
+            return NS(chats=[NS(id=self.target_id, title="Redacted")])
+        if name == "GetMyBoostsRequest":
+            return NS(my_boosts=list(self.slots), chats=list(self.chats))
+        if name == "GetBoostsStatusRequest":
+            return NS(boosts=self.boosts, level=1)
+        if name == "ApplyBoostRequest":
+            if self.flood_wait and not self.flooded:
+                self.flooded = True
+                raise FloodWaitError(request=None, capture=self.flood_wait)
+            if self.apply_error:
+                raise self.apply_error
+            for number in request.slots or []:
+                for item in self.slots:
+                    if item.slot == number:
+                        item.peer = NS(channel_id=self.target_id)
+                self.boosts += 1
+            return NS()
+        if name == "LeaveChannelRequest":
+            self.member = False
+            return NS()
+        raise AssertionError("unexpected request " + name)
+
+
+def account(client=None, *, library="telethon", ensure_error=None, label="Account 24"):
+    adapter = NS(library=library, client=client)
+
+    async def ensure():
+        if ensure_error:
+            raise ensure_error
+        return adapter
+
+    return NS(key="k", store=NS(reload=lambda: {"label": label}), sessions=NS(ensure=ensure))
+
+
+class ParseTargetTests(unittest.TestCase):
+    def test_boost_links_and_plain_names(self):
+        for text in ("https://t.me/boost/Redactexdx", "http://t.me/boost/Redactexdx/",
+                     "https://t.me/boost/Redactexdx?x=1", "t.me/boost/Redactexdx",
+                     "tg://boost?domain=Redactexdx", "https://t.me/Redactexdx",
+                     "https://t.me/s/Redactexdx", "@Redactexdx", "Redactexdx"):
+            self.assertEqual(parse_target(text), TARGET, text)
+
+    def test_invite_links(self):
+        self.assertEqual(parse_target("https://t.me/+1VsKPVziAVlmMDc9"), INVITE)
+        self.assertEqual(parse_target("https://t.me/joinchat/1VsKPVziAVlmMDc9"), INVITE)
+
+    def test_anything_else_is_refused(self):
+        for text in ("", "   ", "https://t.me/Redactexdx/123", "https://example.com/x",
+                     "ab", "a" * 40, "https://t.me/+short", "tg://resolve?domain=x"):
+            with self.assertRaises(SafeError, msg=text):
+                parse_target(text)
+
+
+class BoostAccountTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # An earlier test file may leave a root log handler that points at a
+        # deleted temp folder; keep this module's INFO line away from it.
+        self._logger = logging.getLogger("chat_boost")
+        self._saved = (self._logger.propagate, list(self._logger.handlers))
+        self._logger.propagate = False
+        self._logger.handlers = [logging.NullHandler()]
+
+    async def asyncTearDown(self):
+        self._logger.propagate, self._logger.handlers = self._saved
+
+    async def test_a_non_premium_account_never_touches_the_chat(self):
+        client = FakeClient(premium=False)
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual(result.status, "not-premium")
+        self.assertEqual(client.calls, ["get_me"])
+
+    async def test_free_slots_are_applied_and_the_account_leaves(self):
+        client = FakeClient(slots=[slot(1), slot(2)])
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual(result.status, "applied")
+        self.assertEqual(result.applied, 2)
+        self.assertEqual((result.boosts_before, result.boosts_after), (0, 2))
+        self.assertEqual((result.joined, result.left), (True, "yes"))
+        self.assertEqual(client.calls, [
+            "get_me", "get_entity", "GetParticipantRequest", "GetMyBoostsRequest",
+            "JoinChannelRequest", "get_input_entity", "GetBoostsStatusRequest",
+            "ApplyBoostRequest", "GetBoostsStatusRequest", "GetMyBoostsRequest",
+            "LeaveChannelRequest", "GetParticipantRequest"])
+
+    async def test_used_slots_are_never_moved_without_the_word_move(self):
+        client = FakeClient(slots=[used(1, 999, days(3))], chats=[NS(id=999, title="VIBE VILLAIN")])
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual(result.status, "cooldown")
+        self.assertEqual((result.applied, result.slots_elsewhere), (0, 1))
+        self.assertEqual(result.elsewhere, "VIBE VILLAIN")
+        self.assertGreater(result.cooldown_until, 0)
+        self.assertNotIn("JoinChannelRequest", client.calls)
+        self.assertNotIn("ApplyBoostRequest", client.calls)
+
+    async def test_move_shifts_a_slot_whose_cooldown_has_passed(self):
+        client = FakeClient(slots=[used(1, 999, days(-1)), slot(2)],
+                            chats=[NS(id=999, title="VIBE VILLAIN")])
+        result = await boost_account(account(client), TARGET, move=True)
+        self.assertEqual(result.status, "applied")
+        self.assertEqual(result.applied, 2)
+        applied = [r for r in client.requests if type(r).__name__ == "ApplyBoostRequest"]
+        self.assertEqual(len(applied), 2)  # free slots first, the move in its own request
+        self.assertEqual(applied[0].slots, [2])
+        self.assertEqual(applied[1].slots, [1])
+
+    async def test_a_refused_move_keeps_the_free_boosts(self):
+        class Refused(Exception):
+            pass
+
+        class RefusingClient(FakeClient):
+            async def __call__(self, request):
+                if type(request).__name__ == "ApplyBoostRequest" and request.slots == [1]:
+                    self.calls.append("ApplyBoostRequest")
+                    self.requests.append(request)
+                    raise Refused()
+                return await super().__call__(request)
+
+        client = RefusingClient(slots=[used(1, 999, days(-1)), slot(2)],
+                                chats=[NS(id=999, title="VIBE VILLAIN")])
+        result = await boost_account(account(client), TARGET, move=True)
+        self.assertEqual((result.status, result.applied), ("applied", 1))
+        self.assertEqual(result.detail, "move-Refused")
+        self.assertIn("move refused (Refused)", format_report(TARGET, [result], move=True))
+
+    async def test_move_respects_a_running_cooldown(self):
+        client = FakeClient(slots=[used(1, 999, days(3))], chats=[NS(id=999, title="VIBE VILLAIN")])
+        result = await boost_account(account(client), TARGET, move=True)
+        self.assertEqual((result.status, result.applied), ("cooldown", 0))
+        self.assertNotIn("ApplyBoostRequest", client.calls)
+
+    async def test_slots_already_on_the_target_are_left_alone(self):
+        client = FakeClient(slots=[used(1, 555)])
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual((result.status, result.slots_on_target), ("already", 1))
+        self.assertNotIn("JoinChannelRequest", client.calls)
+        self.assertNotIn("ApplyBoostRequest", client.calls)
+
+    async def test_an_existing_member_is_never_removed(self):
+        client = FakeClient(slots=[slot(1)], member=True)
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual((result.status, result.left), ("applied", "stayed"))
+        self.assertNotIn("JoinChannelRequest", client.calls)
+        self.assertNotIn("LeaveChannelRequest", client.calls)
+
+    async def test_a_short_flood_wait_is_waited_once(self):
+        client = FakeClient(slots=[slot(1)], flood_wait=3)
+        with patch.object(chat_boost.asyncio, "sleep", new=AsyncMock()) as slept:
+            result = await boost_account(account(client), TARGET)
+        self.assertEqual(result.status, "applied")
+        slept.assert_awaited_once()
+        self.assertEqual(client.calls.count("ApplyBoostRequest"), 2)
+
+    async def test_a_long_flood_wait_is_reported_and_never_slept(self):
+        client = FakeClient(slots=[slot(1)], flood_wait=999)
+        with patch.object(chat_boost.asyncio, "sleep", new=AsyncMock()) as slept:
+            result = await boost_account(account(client), TARGET)
+        slept.assert_not_awaited()
+        self.assertEqual((result.status, result.detail, result.left), ("error", "FloodWaitError", "yes"))
+
+    async def test_a_failed_apply_still_leaves(self):
+        client = FakeClient(slots=[slot(1)], apply_error=ValueError("no values are ever reported"))
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual((result.status, result.detail, result.left), ("error", "ValueError", "yes"))
+        self.assertNotIn("no values", result.detail)
+
+    async def test_other_session_types_and_missing_sessions_are_skipped(self):
+        result = await boost_account(account(None, library="pyrogram"), TARGET)
+        self.assertEqual(result.status, "unsupported")
+        result = await boost_account(account(None, ensure_error=SafeError("no session")), TARGET)
+        self.assertEqual((result.status, result.detail), ("no-session", "SafeError"))
+
+    async def test_an_invite_link_joins_boosts_and_leaves(self):
+        client = FakeClient(slots=[slot(1)])
+        result = await boost_account(account(client), INVITE)
+        self.assertEqual((result.status, result.left), ("applied", "yes"))
+        self.assertIn("ImportChatInviteRequest", client.calls)
+        self.assertNotIn("JoinChannelRequest", client.calls)
+
+    async def test_a_chat_that_needs_a_join_request_is_skipped(self):
+        client = FakeClient(slots=[slot(1)], invite=ChatInviteRequest())
+        result = await boost_account(account(client), INVITE)
+        self.assertEqual(result.status, "join-request-required")
+        self.assertNotIn("ImportChatInviteRequest", client.calls)
+
+
+class ReportTests(unittest.TestCase):
+    def results(self):
+        return [
+            BoostResult("Account 5", "not-premium"),
+            BoostResult("Account 23", "cooldown", premium=True, slots_total=4, slots_elsewhere=4,
+                        elsewhere="VIBE VILLAIN", cooldown_until=1798000000),
+            BoostResult("Account 24", "applied", premium=True, slots_total=4, slots_free=4, applied=4,
+                        boosts_before=0, boosts_after=4, joined=True, left="yes"),
+        ]
+
+    def test_report_totals_and_the_move_tip(self):
+        text = format_report(TARGET, self.results(), move=False)
+        self.assertIn("BOOST REPORT — @Redactexdx", text)
+        self.assertIn("move: off", text)
+        self.assertIn("Total boosts applied: 4", text)
+        self.assertIn("not Premium", text)
+        self.assertIn("VIBE VILLAIN", text)
+        self.assertIn("left ✓", text)
+        self.assertIn("`move`", text)
+        self.assertNotIn("STILL A MEMBER", text)
+
+    def test_report_without_the_tip_when_move_was_used(self):
+        text = format_report(TARGET, self.results(), move=True)
+        self.assertIn("move: ON", text)
+        self.assertNotIn("Tip:", text)
+
+    def test_report_flags_an_account_that_did_not_leave(self):
+        rows = [BoostResult("Account 24", "applied", premium=True, slots_total=1, slots_free=1,
+                            applied=1, joined=True, left="no")]
+        text = format_report(TARGET, rows, move=False)
+        self.assertIn("STILL A MEMBER", text)
+        self.assertIn("Total boosts applied: 1", text)
+
+
+class BoostCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.store = Store(self.root)
+        self.store.update(owner_id=1234, api_id=12345, api_hash="a" * 32)
+        self.rt = bot.Runtime(self.store)
+        self.account = self.rt.current
+        self.account.store.update(registered=True, account_user_id=7777, detected_user_id=7777, label="Account 1")
+        self.second = self.rt.registry.create()
+        self.second.store.update(registered=True, account_user_id=8888, detected_user_id=8888, label="Account 2")
+        self.ctx = NS(application=NS(bot_data={"runtime": self.rt}, bot=NS(send_message=AsyncMock())),
+                      user_data={}, args=[])
+
+    async def asyncTearDown(self):
+        await self.rt.registry.close()
+        self.temp.cleanup()
+
+    def message(self, uid=1234):
+        return NS(effective_user=NS(id=uid), effective_chat=NS(type="private"),
+                  effective_message=NS(text="", reply_text=AsyncMock(), delete=AsyncMock()),
+                  callback_query=None)
+
+    def shown(self, update):
+        return "\n".join(call.args[0] for call in update.effective_message.reply_text.await_args_list)
+
+    async def test_only_the_owner_may_boost(self):
+        update = self.message(uid=999)
+        self.ctx.args = ["Redactexdx"]
+        with patch.object(bot, "boost_account", new=AsyncMock()) as run:
+            await bot.boost_command(update, self.ctx)
+        run.assert_not_awaited()
+        self.assertIn("Access denied", self.shown(update))
+
+    async def test_usage_is_shown_without_a_target(self):
+        update = self.message()
+        self.ctx.args = []
+        with patch.object(bot, "boost_account", new=AsyncMock()) as run:
+            await bot.boost_command(update, self.ctx)
+        run.assert_not_awaited()
+        self.assertIn("Usage: /boost", self.shown(update))
+
+    async def test_a_bad_link_is_refused_before_any_account_is_touched(self):
+        update = self.message()
+        self.ctx.args = ["https://example.com/x"]
+        with patch.object(bot, "boost_account", new=AsyncMock()) as run:
+            await bot.boost_command(update, self.ctx)
+        run.assert_not_awaited()
+        self.assertIn("Usage: /boost", self.shown(update))
+
+    async def test_every_profile_is_tried_and_the_report_is_sent(self):
+        update = self.message()
+        self.ctx.args = ["https://t.me/boost/Redactexdx", "move"]
+        rows = [BoostResult("Account 1", "not-premium"),
+                BoostResult("Account 2", "applied", premium=True, slots_total=4, slots_free=4,
+                            applied=4, joined=True, left="yes")]
+        with patch.object(bot, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
+                patch.object(bot, "PACING_SECONDS", 0):
+            await bot.boost_command(update, self.ctx)
+        self.assertEqual(run.await_count, 2)
+        self.assertEqual(run.await_args.args[1], TARGET)
+        self.assertIs(run.await_args.kwargs["move"], True)
+        text = self.shown(update)
+        self.assertIn("Boosting @Redactexdx", text)
+        self.assertIn("move: ON", text)
+        self.assertIn("Total boosts applied: 4", text)
+
+    async def test_one_failing_profile_does_not_stop_the_others(self):
+        update = self.message()
+        self.ctx.args = ["Redactexdx"]
+        rows = [RuntimeError("boom"), BoostResult("Account 2", "not-premium")]
+        with patch.object(bot, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
+                patch.object(bot, "PACING_SECONDS", 0):
+            await bot.boost_command(update, self.ctx)
+        self.assertEqual(run.await_count, 2)
+        text = self.shown(update)
+        self.assertIn("RuntimeError", text)
+        self.assertIn("Account 2", text)
+        self.assertNotIn("boom", text)  # Only the class name is ever shown.
+
+
+if __name__ == "__main__":
+    unittest.main()

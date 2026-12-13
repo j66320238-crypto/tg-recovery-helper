@@ -43,9 +43,11 @@ from host_switch import (current_host_key, current_host_label, load_hosts, perfo
                          save_hosts, switch_screen, sync_standby)
 from sessions import MAX_SESSION_BYTES, account_identity, client_is_up, phone_digits, public_error
 from storage import ProcessLock, SafeError, Store, private_mode, write_stats
+from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, BoostResult,
+                        boost_account, format_report, parse_target)
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.49"
+VERSION = "2.50"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -573,7 +575,8 @@ HELP = (
     "COMMANDS\n"
     "/protection, /lock, /unlock, /autolock, /alerts, /otpfwd, /email, /myids (also /accounts), /timer, /resetpassword (also /reset, /reset_start), "
     "/addaccount, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /removeid, /removesession, /spamcheck, /backup, "
-    "/diag (all-accounts health screen), /shutdown (stop this bot cleanly).\n"
+    "/diag (all-accounts health screen), /shutdown (stop this bot cleanly), "
+    "/boost <link> [move] (Premium boost, then leave).\n"
     "Commands affect only the displayed account; switching never stops other timers. Re-uploading an account with an active job "
     "selects it without replacing its session or timer.\n\n"
     "AUTO-BACKUPS\n"
@@ -1613,6 +1616,42 @@ async def spamcheck_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await allowed(update, context): await spamcheck_action(update, context)
 
 
+@durable_handler
+async def boost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """v2.50: owner-only. Every Premium account joins ONE chat, boosts it with
+    its free slots and leaves again. `move` also shifts slots still assigned
+    to another chat. Nothing else on any account is touched."""
+    if not await allowed(update, context):
+        return
+    rt = runtime_of(context)
+    args = [a for a in (context.args or []) if a]
+    move = any(a.lower() == "move" for a in args)
+    targets = [a for a in args if a.lower() != "move"]
+    if len(targets) != 1:
+        await reply(update, context, BOOST_USAGE, show_active=False)
+        return
+    try:
+        target = parse_target(targets[0])
+    except SafeError as error:
+        await reply(update, context, str(error), show_active=False)
+        return
+    shown = "@" + target[1] if target[0] == "username" else "the invite link"
+    await reply(update, context, f"Boosting {shown} with every Premium account (move: {'ON' if move else 'off'}). "
+                "Each account joins, boosts and leaves; this can take a minute.", show_active=False)
+    results = []
+    for key in rt.registry.keys():
+        label = key
+        try:
+            account = rt.registry.get(key)
+            label = str(account.store.reload().get("label") or key)
+            results.append(await asyncio.wait_for(boost_account(account, target, move=move), ACCOUNT_TIMEOUT))
+        except Exception as error:
+            # One bad profile never stops the others; only the class name is shown.
+            results.append(BoostResult(label=label, status="error", detail=type(error).__name__))
+        await asyncio.sleep(PACING_SECONDS)
+    await reply(update, context, format_report(target, results, move=move), show_active=False)
+
+
 async def _cb_home(update, context, rt):
     clear_draft(context)
     await reply(update, context, WELCOME)
@@ -2242,6 +2281,7 @@ async def on_startup(app: Application):
             BotCommand("diag", "Read-only health screen: every account, backup, clocks"),
             BotCommand("switch", "Switch hosting between configured servers"),
             BotCommand("sync", "Sync all standby servers now"),
+            BotCommand("boost", "Premium boost for one chat: join, boost, leave"),
             BotCommand("shutdown", "Stop this bot cleanly; auto-restart stays blocked"),
         ])
     except Exception as error:
@@ -2513,6 +2553,7 @@ def main():
                 ("help", help_command), ("session", session_command), ("spamcheck", spamcheck_command),
                 ("backup", backup_command),
                 ("diag", diag_command), ("switch", switch_command), (["sync", "syncall"], sync_command), ("shutdown", shutdown_command),
+                ("boost", boost_command),
             ):
                 app.add_handler(CommandHandler(command, handler))
             app.add_handler(CallbackQueryHandler(callback))
