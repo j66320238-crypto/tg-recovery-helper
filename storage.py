@@ -94,6 +94,10 @@ DEFAULTS: dict[str, Any] = {
     "login_email_change": {},
     "universal_password": "",
     "password_action": "",
+    # v2.51 (owner request): when ON, every time the reset flow ends with 2FA
+    # OFF (the password is disabled) the bot applies the saved universal
+    # password. /autopass turns it OFF; then every job keeps its own password.
+    "auto_universal_when_2fa_off": True,
     # Auto-relock: after /unlock, the protection lock turns ON again by itself
     # after this many seconds (0 = stay OFF until /lock). Default 1 minute.
     "auto_relock_seconds": 60,

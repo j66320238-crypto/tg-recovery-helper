@@ -35,12 +35,31 @@ def remaining(value: int, now: int) -> str:
 
 
 class RecoveryEngine:
-    def __init__(self, store: Store, sessions, vault: Vault, clock: Callable = time.time):
+    def __init__(self, store: Store, sessions, vault: Vault, clock: Callable = time.time,
+                 universal_provider: Callable | None = None):
         self.store, self.sessions, self.vault, self.clock = store, sessions, vault, clock
+        # v2.51: optional () -> (encrypted universal password, switch ON?) reader.
+        # Without a provider the engine behaves exactly as before.
+        self.universal_provider = universal_provider
         self.lock = asyncio.Lock()
 
     def now(self) -> int:
         return int(self.clock())
+
+    def _auto_universal(self) -> str:
+        """v2.51: the encrypted universal password when the owner's switch is ON.
+
+        Returns "" (feature off, nothing saved, or unreadable) so every caller
+        falls back to the previous behaviour without an exception."""
+        if not self.universal_provider:
+            return ""
+        try:
+            saved, enabled = self.universal_provider()
+        except Exception as error:
+            log.warning("Auto universal password could not be read (%s)", type(error).__name__)
+            return ""
+        saved = str(saved or "")
+        return saved if enabled and saved.startswith("fernet:") else ""
 
     def _notice(self, text: str) -> None:
         self.store.queue(text)
@@ -163,7 +182,7 @@ class RecoveryEngine:
                 "The seven-day reset has NOT started. The confirmed request will be retried then while the bot is online."
             )
         elif result.kind == "ok":
-            if not self.store.data.get("pending_new_password"):
+            if not self.store.data.get("pending_new_password") and not self._auto_universal():
                 self._finish_raw_removal()  # Removal-only job: the password is gone, nothing to apply.
             else:
                 self.store.update(
@@ -178,6 +197,24 @@ class RecoveryEngine:
     async def _apply(self, adapter):
         """Never initiate another reset after the old password has been removed."""
         data = self.store.reload()
+        # v2.51: the password is about to be disabled. With the owner's switch
+        # ON the saved universal password is the one that gets applied - also
+        # for a job that saved its own password. An explicit /setpassword job
+        # keeps the password the owner just confirmed for this account.
+        universal = ""
+        if data.get("password_action") != "set":
+            universal = self._auto_universal()
+            if universal:
+                try:
+                    self.vault.open(universal)  # Fail closed before any account change.
+                except SafeError:
+                    universal = ""
+                    self._notice(
+                        "AUTO UNIVERSAL PASSWORD is ON, but the saved universal password could not be opened. "
+                        "Nothing was changed for this account. Save it again with /universal.")
+        if universal and data.get("pending_new_password") != universal:
+            self.store.update(pending_new_password=universal, pending_hint="")
+            data = self.store.reload()
         if not data.get("pending_new_password"):
             self._finish_raw_removal()  # Defensive: a raw job has no password to apply.
             return
@@ -235,10 +272,12 @@ class RecoveryEngine:
             logged_out = (" Other-device logout could not be confirmed (" + type(error).__name__
                           + "); open the Other devices report to verify.")
         title = "PASSWORD SET DONE" if data.get("password_action") == "set" else "PASSWORD RESET DONE"
+        source = (" Applied: your saved UNIVERSAL password (auto-apply is ON; /autopass off keeps a job's own password)."
+                  if universal else "")
         log.info("New 2FA password confirmed by Telegram; encrypted pending value cleared")
         self._notice(
             "PIN\n" + title + "\n" + account_identity(data) + "\n\n"
-            "Telegram confirmed the new 2FA password is ON." + logged_out + " "
+            "Telegram confirmed the new 2FA password is ON." + source + logged_out + " "
             "No recovery email was requested or changed. The saved copy was cleared after confirmation and is not included here. "
             "This bot session was not logged out."
         )
@@ -334,7 +373,7 @@ class RecoveryEngine:
                     return self.summary()
                 info = await asyncio.wait_for(adapter.info(), timeout=40)
                 if not info.has_password:
-                    if not data.get("pending_new_password"):
+                    if not data.get("pending_new_password") and not self._auto_universal():
                         self._finish_raw_removal()  # The removal-only job is already complete.
                         return self.summary()
                     self.store.update(phase="old_removed")
@@ -370,6 +409,9 @@ class RecoveryEngine:
     async def cancel(self) -> str:
         async with self.lock:
             data = self.store.reload()
+            # v2.51: only a job that was actually active can have had its
+            # password disabled by this bot's reset flow.
+            was_active = data["reset_status"] == "waiting" and data.get("password_action") != "set"
             if not data["registered"] or not int(data.get("account_user_id") or 0):
                 raise SafeError("Verify this account with /verify before cancelling a Telegram reset.")
             try:
@@ -406,8 +448,47 @@ class RecoveryEngine:
             )
             log.info("Owner cancelled local recovery work; any active Telegram reset was declined")
             if not info.has_password:
+                if was_active:
+                    try:
+                        if await self._apply_universal_after_cancel(adapter):
+                            return ("Automatic work cancelled. 2FA was OFF, so AUTO UNIVERSAL PASSWORD applied your saved "
+                                    "universal password now. No device was logged out. /autopass off disables this.")
+                    except Exception as error:
+                        log.warning("Auto universal password after cancel deferred (%s)", type(error).__name__)
                 return "Automatic work cancelled and pending password cleared. IMPORTANT: 2FA is currently OFF; set it in Telegram or use /setpassword. An already-removed password cannot be restored by cancellation."
             return "Cancellation confirmed. Saved automatic work and pending password were cleared. Cancelling may cause a Telegram cooldown before another reset."
+
+    async def _apply_universal_after_cancel(self, adapter) -> bool:
+        """v2.51: a cancel left 2FA OFF. With the switch ON the saved universal
+        password is applied. The job stays cancelled and NO device is logged out."""
+        universal = self._auto_universal()
+        if not universal:
+            return False
+        try:
+            plaintext = self.vault.open(universal)
+        except SafeError:
+            self._notice("AUTO UNIVERSAL PASSWORD is ON, but the saved universal password could not be opened. "
+                         "Nothing was changed for this account.")
+            return False
+        info = await asyncio.wait_for(adapter.info(), timeout=40)
+        if info.has_password:
+            return False  # Someone set a password meanwhile; never overwrite it.
+        self.store.update(password_apply_status="applying")
+        try:
+            applied = await asyncio.wait_for(adapter.set_password(plaintext, ""), timeout=90)
+            if applied is False:
+                raise SafeError("Telegram did not confirm the universal password.")
+        except Exception:
+            self.store.update(password_apply_status="not_confirmed")
+            raise
+        finally:
+            plaintext = ""  # Best effort only; Python cannot guarantee memory erasure.
+        self.store.update(password_apply_status="applied")
+        log.info("Auto universal password applied after a cancel that left 2FA OFF")
+        self._notice(account_identity(self.store.reload()) + "\n\n"
+                     "AUTO UNIVERSAL PASSWORD: 2FA was OFF after the cancel, so your saved universal password is now ON. "
+                     "No device was logged out and the cancelled job was not restarted. /autopass off disables this.")
+        return True
 
     async def spamcheck(self) -> str:
         async with self.lock:

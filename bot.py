@@ -47,7 +47,7 @@ from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, B
                         boost_account, format_report, parse_target)
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.50"
+VERSION = "2.51"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -574,9 +574,8 @@ HELP = (
     "5. Saved jobs are checked on startup, hourly and daily against Telegram: a reset cancelled outside the bot is reported to you. When the password is applied, every OTHER device of that account is logged out automatically.\n\n"
     "COMMANDS\n"
     "/protection, /lock, /unlock, /autolock, /alerts, /otpfwd, /email, /myids (also /accounts), /timer, /resetpassword (also /reset, /reset_start), "
-    "/addaccount, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /removeid, /removesession, /spamcheck, /backup, "
-    "/diag (all-accounts health screen), /shutdown (stop this bot cleanly), "
-    "/boost <link> [move] (Premium boost, then leave).\n"
+    "/addaccount, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /autopass, /removeid, /removesession, /spamcheck, /backup, "
+    "/diag (all-account health), /shutdown (stop cleanly), /boost <link> [move] (Premium boost, then leave).\n"
     "Commands affect only the displayed account; switching never stops other timers. Re-uploading an account with an active job "
     "selects it without replacing its session or timer.\n\n"
     "AUTO-BACKUPS\n"
@@ -1075,12 +1074,15 @@ async def universal_action(update, context):
     rt = runtime_of(context)
     saved = str(rt.store.reload().get("universal_password") or "")
     status = "SET" if saved.startswith("fernet:") else "NOT SET"
+    auto = "ON" if bool(rt.store.reload().get("auto_universal_when_2fa_off", True)) else "OFF"
     await reply(update, context,
-        "UNIVERSAL PASSWORD\nStatus: " + status + "\n\n"
+        "UNIVERSAL PASSWORD\nStatus: " + status + "\nAuto-apply when 2FA is OFF: " + auto + "\n\n"
         "One encrypted password is used when you press Reset or Enable 2FA. It is never shown, logged or included in the done message. "
-        "A job that is already waiting keeps its own saved password. No session is logged out by saving this.",
+        "With auto-apply ON, a waiting reset job applies this password as soon as its old one is removed. "
+        "No session is logged out by saving this.",
         Markup([[Button("Set universal password", callback_data="universal:set")],
                 [Button("Clear universal password", callback_data="universal:clear")],
+                [Button("Auto-apply: " + auto + " (change)", callback_data="autopass")],
                 [Button("Main menu", callback_data="home")]]))
 
 
@@ -1107,6 +1109,46 @@ async def universal_clear_action(update, context):
 @durable_handler
 async def universal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await allowed(update, context): await universal_action(update, context)
+
+
+def autopass_text(rt) -> str:
+    data = rt.store.reload()
+    on = bool(data.get("auto_universal_when_2fa_off", True))
+    saved = str(data.get("universal_password") or "").startswith("fernet:")
+    return ("AUTO UNIVERSAL PASSWORD\nStatus: " + ("ON" if on else "OFF")
+            + "\nUniversal password saved: " + ("YES" if saved else "NO")
+            + "\n\nON: whenever a reset ends with 2FA OFF (the password is disabled), the bot applies your saved "
+              "universal password — also for a job that saved its own password, and after a cancel that left 2FA OFF "
+              "(no device is logged out in that case).\n"
+              "OFF: every job uses its own saved password and a removal-only job applies nothing.\n"
+              "Use /autopass on or /autopass off.")
+
+
+def autopass_markup(on: bool):
+    return Markup([[Button("Turn ON", callback_data="autopass:on"), Button("Turn OFF", callback_data="autopass:off")],
+                   [Button("Universal password", callback_data="universal"), Button("Main menu", callback_data="home")]])
+
+
+async def autopass_action(update, context, value=None):
+    """v2.51: the owner's switch for applying the universal password whenever
+    a reset leaves 2FA OFF. Default ON; the value is never secret."""
+    rt = runtime_of(context)
+    if value in ("on", "off"):
+        rt.store.update(auto_universal_when_2fa_off=(value == "on"))
+        log.info("Auto universal password switched %s", value.upper())
+    on = bool(rt.store.reload().get("auto_universal_when_2fa_off", True))
+    await reply(update, context, autopass_text(rt), autopass_markup(on), show_active=False)
+
+
+@durable_handler
+async def autopass_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await allowed(update, context):
+        return
+    raw = " ".join(context.args or []).strip().lower()
+    if raw and raw not in ("on", "off"):
+        await reply(update, context, "Use /autopass on or /autopass off.", show_active=False)
+        return
+    await autopass_action(update, context, raw or None)
 
 
 @durable_handler
@@ -1800,6 +1842,18 @@ async def _cb_universal_clear(update, context, rt):
     await universal_clear_action(update, context)
 
 
+async def _cb_autopass(update, context, rt):
+    await autopass_action(update, context)
+
+
+async def _cb_autopass_on(update, context, rt):
+    await autopass_action(update, context, "on")
+
+
+async def _cb_autopass_off(update, context, rt):
+    await autopass_action(update, context, "off")
+
+
 async def _cb_univclear(update, context, rt):
     action = update.callback_query.data or ""
     draft = context.user_data.get("draft") or {}
@@ -2046,6 +2100,7 @@ EXACT_CALLBACKS = {
     "dashboard": _cb_dashboard, "addaccount": _cb_addaccount, "removeaccount": _cb_removeaccount,
     "verify": _cb_verify, "universal": _cb_universal,
     "universal:set": _cb_universal_set, "universal:clear": _cb_universal_clear,
+    "autopass": _cb_autopass, "autopass:on": _cb_autopass_on, "autopass:off": _cb_autopass_off,
     "reset": _cb_reset, "status": _cb_status, "check": _cb_check, "cancel": _cb_cancel,
     "spamcheck": _cb_spamcheck, "session": _cb_session,
     "upload_warn": _cb_upload_compat, "upload_now": _cb_upload_compat,
@@ -2273,6 +2328,7 @@ async def on_startup(app: Application):
             BotCommand("spamcheck", "SpamBot reply for selected account"),
             BotCommand("setpassword", "Enable 2FA only when already off"),
             BotCommand("universal", "Save one password used by Reset"),
+            BotCommand("autopass", "Auto-apply the universal password when 2FA is OFF"),
             BotCommand("removeaccount", "Remove an inactive local profile"),
             BotCommand("removeid", "Remove a profile by number: ID only, session kept"),
             BotCommand("removesession", "Remove a profile by number: ID and session"),
@@ -2548,7 +2604,7 @@ def main():
                 ("addaccount", addaccount_command), ("verify", verify_command),
                 ("removeaccount", removeaccount_command), ("setpassword", setpassword_command),
                 ("removeid", removeid_command), ("removesession", removesession_command),
-                ("universal", universal_command),
+                ("universal", universal_command), ("autopass", autopass_command),
                 ("status", status_command), ("check", check_command), ("cancel", cancel_command),
                 ("help", help_command), ("session", session_command), ("spamcheck", spamcheck_command),
                 ("backup", backup_command),

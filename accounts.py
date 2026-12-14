@@ -145,7 +145,15 @@ class AccountRegistry:
         # Keep common application credentials synchronized, never a bot token.
         store.update(api_id=self.controller.data["api_id"], api_hash=self.controller.data["api_hash"], owner_id=0, bot_token="")
         manager = SessionManager(store, shared_root=self.root)
-        engine = RecoveryEngine(store, manager, self.vault)
+        controller = self.controller
+
+        def universal_provider():
+            # v2.51: the controller's saved universal password and the owner's
+            # /autopass switch, read fresh for every reset decision.
+            data = controller.reload()
+            return str(data.get("universal_password") or ""), bool(data.get("auto_universal_when_2fa_off", True))
+
+        engine = RecoveryEngine(store, manager, self.vault, universal_provider=universal_provider)
         account = AccountContext(key, store, manager, engine)
         self.cache[key] = account
         return account
