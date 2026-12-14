@@ -45,9 +45,10 @@ from sessions import MAX_SESSION_BYTES, account_identity, client_is_up, phone_di
 from storage import ProcessLock, SafeError, Store, private_mode, write_stats
 from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, BoostResult,
                         boost_account, format_report, parse_target)
+from otp_fetch import age_text, fetch_latest_otp
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.51"
+VERSION = "2.52"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -85,6 +86,7 @@ def menu() -> Markup:
         [Button("Check saved job", callback_data="check"), Button("Cancel THIS reset", callback_data="cancel")],
         [Button("Security alerts", callback_data="alerts"), Button("Session setup", callback_data="session")],
         [Button("Email", callback_data="email"), Button("OTP forward", callback_data="otpfwd")],
+        [Button("Fetch latest OTP", callback_data="fetchotp"), Button("Auto-pass", callback_data="autopass")],
         [Button("Switch server", callback_data="switch"), Button("Help", callback_data="help")],
     ])
 
@@ -574,10 +576,10 @@ HELP = (
     "5. Saved jobs are checked on startup, hourly and daily against Telegram: a reset cancelled outside the bot is reported to you. When the password is applied, every OTHER device of that account is logged out automatically.\n\n"
     "COMMANDS\n"
     "/protection, /lock, /unlock, /autolock, /alerts, /otpfwd, /email, /myids (also /accounts), /timer, /resetpassword (also /reset, /reset_start), "
-    "/addaccount, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /autopass, /removeid, /removesession, /spamcheck, /backup, "
-    "/diag (all-account health), /shutdown (stop cleanly), /boost <link> [move] (Premium boost, then leave).\n"
+    "/addaccount, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /autopass, /fetchotp, /removeid, /removesession, "
+    "/spamcheck, /backup, /diag (health), /shutdown (stop), /boost <link> [move] (boost, then leave).\n"
     "Commands affect only the displayed account; switching never stops other timers. Re-uploading an account with an active job "
-    "selects it without replacing its session or timer.\n\n"
+    "keeps its session and timer.\n\n"
     "AUTO-BACKUPS\n"
     "Every few hours the bot mails this chat a full-folder zip (code, config, account states and sessions — never the virtualenv) "
     "with a session status list: which accounts have a session file and which do not. /backup builds one on demand; only the last "
@@ -596,7 +598,7 @@ HELP = (
     "time and this bot session stay trusted and are never logged out. New active sessions are individually revoked while ON, and new "
     "passkeys are auto-removed while ON. Not a pre-login block; Telegram limits apply and failure is never called success. Your own "
     "NEW login is also a target: /unlock first, then /lock after; /autolock re-arms by itself after your set time (default 60s). "
-    "Alert switches never disable the lock.\n\n"
+    "Fetch OTP works only while the lock is OFF. Alert switches never disable the lock.\n\n"
     "LOGIN EMAIL\n"
     "/email (and dashboards) show Login email plus a separate 2FA recovery-email status. Only an EXISTING login email can be changed: "
     "enter the new address, press Send code, then enter the code EMAILED to it. NOT SET means no sign-in/SMS setup is started; use the "
@@ -756,6 +758,42 @@ async def otpfwd_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await allowed(update, context): await otpfwd_action(update, context)
 
 
+async def fetchotp_action(update, context, key=None):
+    """v2.52: show the latest official login code for ONE account. Read-only,
+    and only while that account's protection lock is OFF (owner's rule)."""
+    rt = runtime_of(context)
+    account = rt.registry.get(key)  # A stale/removed account never falls back silently.
+    result = await fetch_latest_otp(account)
+    if result.get("lock_on"):
+        await reply(update, context,
+            "FETCH OTP - NOT AVAILABLE\n" + account.label() + "\n\n"
+            "The protection lock is ON for this account, so the bot already handles its official messages. "
+            "Fetch works only while the lock is OFF. Turn it OFF with /unlock (it re-arms by itself after the "
+            "auto-relock time; /autolock 0 keeps it OFF until /lock), then press Fetch latest OTP again.\n"
+            "Nothing was read, forwarded or deleted.", show_active=False, wait_notice=False)
+        return
+    if not result.get("found"):
+        newest = (" The newest official message arrived " + stamp(result["newest_date"]) + "."
+                  if result.get("newest_date") else "")
+        await reply(update, context,
+            "NO OTP FOUND\n" + account.label() + "\n\n"
+            "No login code in the newest " + str(result.get("read", 0)) + " official message(s) of this account."
+            + newest + "\nNothing was forwarded, deleted or saved.", show_active=False, wait_notice=False)
+        return
+    lines = ["LATEST OTP", account.label(), "", "Code: " + result["code"],
+             "Received: " + (stamp(result["date"]) if result.get("date") else "time unavailable")
+             + " (" + age_text(result["date"], time.time()) + ")"]
+    if rt.store.reload().get("otp_owner_full_text", True):
+        lines += ["", "Message text:", result["text"]]
+    lines += ["", "Read-only: nothing was forwarded, deleted or saved. The session was not changed."]
+    await reply(update, context, "\n".join(lines), show_active=False, wait_notice=False)
+
+
+@durable_handler
+async def fetchotp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await allowed(update, context): await fetchotp_action(update, context)
+
+
 async def autolock_action(update, context, key):
     rt = runtime_of(context)
     rt.registry.get(key)  # A stale/removed account never falls back silently.
@@ -889,12 +927,15 @@ async def account_option(update, context, key, action):
     actions = {"refresh", "more", "reset", "live", "check", "cancel", "spam", "verify", "session", "remove", "set",
                "alerts", "alerts_on", "alerts_off", "guard", "guard_on", "guard_off", "devices",
                "autolock", "otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold",
-               "email", "emailrefresh", "emailchange", "emailresume", "emailcancel"}
+               "email", "emailrefresh", "emailchange", "emailresume", "emailcancel", "fetchotp"}
     if action not in actions:
         raise SafeError("This account option has expired. Open My IDs again.")
     rt = runtime_of(context)
     if action == "autolock":
         await autolock_action(update, context, key)
+        return
+    if action == "fetchotp":
+        await fetchotp_action(update, context, key)  # Read-only: the selected account is not switched.
         return
     if action in ("otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold"):
         rt.registry.get(key)  # A stale/removed account must never fall back.
@@ -1017,9 +1058,12 @@ async def ask_password(update, context, mode="reset"):
         "mode": mode, "created": int(time.time()), "account_key": rt.registry.active_key,
         "account_user_id": int(rt.account_store.data["account_user_id"]),
     }
+    auto = bool(rt.store.reload().get("auto_universal_when_2fa_off", True))
+    note = (" Auto-apply is ON but no universal password is saved, so this job keeps the password you enter; "
+            "save one with /universal to have it applied automatically." if auto else "")
     await reply(update, context,
-        "No universal password is saved yet. Send a password for THIS account only (10-128 characters). "
-        "No email is asked. It is saved privately and applied with no email step. "
+        "No universal password is saved yet. Send a password for THIS account only (10-128 characters)." + note +
+        " No email is asked. It is saved privately and applied with no email step. "
         "Next I will ask you to enter it again; /cancel stops input.")
 
 
@@ -1854,6 +1898,10 @@ async def _cb_autopass_off(update, context, rt):
     await autopass_action(update, context, "off")
 
 
+async def _cb_fetchotp(update, context, rt):
+    await fetchotp_action(update, context)
+
+
 async def _cb_univclear(update, context, rt):
     action = update.callback_query.data or ""
     draft = context.user_data.get("draft") or {}
@@ -2101,6 +2149,7 @@ EXACT_CALLBACKS = {
     "verify": _cb_verify, "universal": _cb_universal,
     "universal:set": _cb_universal_set, "universal:clear": _cb_universal_clear,
     "autopass": _cb_autopass, "autopass:on": _cb_autopass_on, "autopass:off": _cb_autopass_off,
+    "fetchotp": _cb_fetchotp,
     "reset": _cb_reset, "status": _cb_status, "check": _cb_check, "cancel": _cb_cancel,
     "spamcheck": _cb_spamcheck, "session": _cb_session,
     "upload_warn": _cb_upload_compat, "upload_now": _cb_upload_compat,
@@ -2329,6 +2378,7 @@ async def on_startup(app: Application):
             BotCommand("setpassword", "Enable 2FA only when already off"),
             BotCommand("universal", "Save one password used by Reset"),
             BotCommand("autopass", "Auto-apply the universal password when 2FA is OFF"),
+            BotCommand("fetchotp", "Latest login code for the selected account (lock OFF only)"),
             BotCommand("removeaccount", "Remove an inactive local profile"),
             BotCommand("removeid", "Remove a profile by number: ID only, session kept"),
             BotCommand("removesession", "Remove a profile by number: ID and session"),
@@ -2605,6 +2655,7 @@ def main():
                 ("removeaccount", removeaccount_command), ("setpassword", setpassword_command),
                 ("removeid", removeid_command), ("removesession", removesession_command),
                 ("universal", universal_command), ("autopass", autopass_command),
+                ("fetchotp", fetchotp_command),
                 ("status", status_command), ("check", check_command), ("cancel", cancel_command),
                 ("help", help_command), ("session", session_command), ("spamcheck", spamcheck_command),
                 ("backup", backup_command),

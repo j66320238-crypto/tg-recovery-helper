@@ -96,7 +96,7 @@ def account_keyboard(key: str, data: dict, *, more: bool = False) -> Markup:
             [account_button(key, "verify", "Verify phone"), account_button(key, "session", "Session setup")],
             [account_button(key, "email", "Email"), account_button(key, "set", "Enable 2FA if OFF")],
             [account_button(key, "alerts", "Security alerts"), account_button(key, "devices", "Other devices")],
-            [account_button(key, "guard", "Protection lock")],
+            [account_button(key, "guard", "Protection lock"), account_button(key, "fetchotp", "Fetch latest OTP")],
             [account_button(key, "remove", "Remove local profile"), account_button(key, "refresh", "Back to this account")],
             [Button("My IDs", callback_data="myids")],
         ])
@@ -109,7 +109,7 @@ def account_keyboard(key: str, data: dict, *, more: bool = False) -> Markup:
     rows += [
         [account_button(key, "email", "Email"), account_button(key, "spam", "SpamBot check")],
         [account_button(key, "alerts", "Security alerts"), account_button(key, "devices", "Other devices")],
-        [account_button(key, "guard", "Protection lock")],
+        [account_button(key, "guard", "Protection lock"), account_button(key, "fetchotp", "Fetch latest OTP")],
         [account_button(key, "more", "More options"), Button("My IDs", callback_data="myids")],
         [Button("Main menu", callback_data="home")],
     ]

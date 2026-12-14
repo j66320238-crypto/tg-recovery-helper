@@ -14,6 +14,7 @@ import html
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -477,6 +478,9 @@ def _safe_status_payload() -> dict:
         payload["backup_last_at"] = int(ctrl.get("backup_last_at") or 0)
         payload["backup_last_kb"] = int(ctrl.get("backup_last_kb") or 0)
         payload["backup_last_error"] = str(ctrl.get("backup_last_error") or "")
+        # v2.52: two booleans for the private status check - never the password itself.
+        payload["autopass"] = bool(ctrl.get("auto_universal_when_2fa_off", True))
+        payload["universal_saved"] = str(ctrl.get("universal_password") or "").startswith("fernet:")
         for key in ctrl.get("profiles") or []:
             cfg = ROOT / "accounts" / str(key) / "config.json"
             if not cfg.is_file():
@@ -495,6 +499,9 @@ def _safe_status_payload() -> dict:
                 "reset_retry_at": (int(d.get("retry_at") or 0)
                                    if str(d.get("wait_kind") or "") == "cooldown" else 0),
                 "reset_error": str(d.get("last_error_code") or ""),
+                # v2.52: the controlled apply-state word only (applied, not_started, ...).
+                "password_apply": (str(d.get("password_apply_status") or "")
+                                   if re.fullmatch(r"[a-z_]{1,32}", str(d.get("password_apply_status") or "")) else ""),
                 "lock": bool(d.get("protection_lock_enabled", True)),
                 "fwd_enabled": bool(d.get("otp_forward_enabled", True)),
                 "fwd_error": str(st.get("error") or ""),

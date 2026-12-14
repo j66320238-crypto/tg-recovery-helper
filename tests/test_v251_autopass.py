@@ -433,7 +433,7 @@ class AutopassUiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Status: SET", texts[1])
 
     def test_command_is_registered_and_documented(self):
-        self.assertEqual(bot.VERSION, "2.51")
+        self.assertGreaterEqual(tuple(int(part) for part in bot.VERSION.split(".")), (2, 51))
         self.assertIn("/autopass", bot.HELP)
         self.assertLessEqual(len(bot.HELP), 3596)
         self.assertIn('("autopass", autopass_command)', inspect.getsource(bot.main))
