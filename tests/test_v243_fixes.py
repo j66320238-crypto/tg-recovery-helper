@@ -409,7 +409,7 @@ class DiagScreenTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_version_bumped(self):
-        self.assertIn(bot.VERSION, ("2.43", "2.44", "2.45", "2.47", "2.48", "2.49", "2.50", "2.51", "2.52", "2.53"))
+        self.assertIn(bot.VERSION, ("2.43", "2.44", "2.45", "2.47", "2.48", "2.49", "2.50", "2.51", "2.52", "2.53", "2.54"))
 
 
 if __name__ == "__main__":

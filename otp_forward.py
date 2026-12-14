@@ -1093,7 +1093,8 @@ class OtpForwarder:
                     and now - state["spam_since"] >= self.SPAM_REMIND_AFTER:
                 if await self._spam_hold_reminder(account, app):
                     state["spam_reminded"] = True
-            if self._flag("service_auto_delete_when_locked") and await self._lock_on(account):
+            # v2.54: a profile whose bot session was logged out has no chat to sweep.
+            if data.get("session_name") and self._flag("service_auto_delete_when_locked") and await self._lock_on(account):
                 # v2.31: while the protection lock is ON, the account's own
                 # service chat stays empty and Telegram is muted+archived once.
                 if await self._sweep_service_chat(account):

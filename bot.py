@@ -46,9 +46,10 @@ from storage import ProcessLock, SafeError, Store, private_mode, write_stats
 from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, BoostResult,
                         boost_account, format_report, parse_target)
 from otp_fetch import age_text, fetch_latest_otp
+from add_id import AddIdService, AddIdStopped
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.53"
+VERSION = "2.54"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -83,6 +84,7 @@ def menu() -> Markup:
         [Button("Reset password", callback_data="reset"), Button("Universal password", callback_data="universal")],
         [Button("Live status", callback_data="status"), Button("Protection lock", callback_data="protection")],
         [Button("Add my account", callback_data="addaccount"), Button("SpamBot check", callback_data="spamcheck")],
+        [Button("Add ID (number + OTP)", callback_data="addid")],
         [Button("Check saved job", callback_data="check"), Button("Cancel THIS reset", callback_data="cancel")],
         [Button("Security alerts", callback_data="alerts"), Button("Session setup", callback_data="session")],
         [Button("Email", callback_data="email"), Button("OTP forward", callback_data="otpfwd")],
@@ -145,6 +147,10 @@ async def erase_input(update: Update):
 
 
 def clear_draft(context):
+    draft = context.user_data.get("draft")
+    if isinstance(draft, dict) and draft.get("mode") == "addid":
+        with contextlib.suppress(Exception):
+            runtime_of(context).add_id.abandon_later(str(draft.get("nonce") or ""))  # v2.54: no half-open login
     for key in ("flow", "draft", "after_session", "session_choices", "session_account", "session_intent_at",
                 "cancel_nonce", "cancel_account", "remove_nonce", "remove_account",
                 "upload_nonce", "upload_account", "upload_until",
@@ -164,6 +170,7 @@ class Runtime:
         self.registry = AccountRegistry(store)
         self.vault = self.registry.vault
         self.router = SessionRouter(self.registry)
+        self.add_id = AddIdService(self.registry, self.router)  # v2.54: number + code + 2FA password
         self.notice_lock = asyncio.Lock()
         self.task = None
         self.security = SecurityMonitor(self.registry, self.store)
@@ -575,8 +582,8 @@ HELP = (
     "4. Press the final confirmation for the displayed account. Telegram supplies the reset/cooldown date.\n"
     "5. Saved jobs are checked on startup, hourly and daily against Telegram: a reset cancelled outside the bot is reported to you. When the password is applied, every OTHER device of that account is logged out automatically.\n\n"
     "COMMANDS\n"
-    "/protection, /lock, /unlock, /autolock, /alerts, /otpfwd, /email, /myids (also /accounts), /timer, /resetpassword (also /reset, /reset_start), "
-    "/addaccount, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /autopass, /fetchotp, /removeid, /removesession, "
+    "/protection, /lock, /unlock, /autolock, /alerts, /otpfwd, /email, /myids (also /accounts), /timer, /resetpassword (also /reset), "
+    "/addaccount, /addid, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /autopass, /fetchotp, /removeid, /removesession, "
     "/spamcheck, /backup, /diag (health), /shutdown (stop), /boost <link> [move] (boost, then leave).\n"
     "Commands affect only the displayed account; switching never stops other timers. Re-uploading an account with an active job "
     "keeps its session and timer.\n\n"
@@ -616,7 +623,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @durable_handler
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await allowed(update, context):
-        await reply(update, context, HELP)
+        await reply(update, context, HELP, show_active=False)  # v2.54: the whole screen fits the 3600-char cap
 
 
 async def accounts_action(update, context, page=0):
@@ -1014,6 +1021,97 @@ async def addaccount_action(update, context):
 @durable_handler
 async def addaccount_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await allowed(update, context): await addaccount_action(update, context)
+
+
+ADDID_STEPS = ("addid_phone", "addid_code", "addid_password")
+
+
+async def addid_action(update, context):
+    """v2.54: sign in to one of the owner's own accounts with number, login code and 2FA password."""
+    rt = runtime_of(context)
+    clear_draft(context)
+    await rt.add_id.cancel()  # An unfinished earlier login never blocks a new one.
+    context.user_data["flow"] = "addid_phone"
+    context.user_data["draft"] = {"mode": "addid", "created": int(time.time()), "nonce": ""}
+    await reply(update, context,
+        "ADD ID — sign in to one of your own Telegram accounts\n\n"
+        "1. Send the phone number with country code, e.g. +919876543210.\n"
+        "2. Telegram sends a login code to that account; send the code here.\n"
+        "3. If the account has 2FA, send its password.\n\n"
+        "The code and the password are used once, are never saved or shown, and your messages are deleted from this chat. "
+        "The new ID keeps the protection lock ON, security alerts ON and OTP forward ON. "
+        "No other device is logged out and no other account is changed. /cancel stops.",
+        wait_notice=False)
+
+
+@durable_handler
+async def addid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await allowed(update, context): await addid_action(update, context)
+
+
+async def addid_input(update, context, step, text):
+    """One Add ID step. The owner's message is already deleted; nothing typed here is stored."""
+    rt = runtime_of(context)
+    draft = context.user_data.get("draft")
+    if not isinstance(draft, dict) or draft.get("mode") != "addid":
+        clear_draft(context)
+        await reply(update, context, "This Add ID step is no longer valid. Start Add ID again.", wait_notice=False)
+        return
+    if step == "addid_phone":
+        try:
+            pending = await rt.add_id.start(text)
+        except SafeError as error:
+            await reply(update, context, str(error) + " Nothing was added.", wait_notice=False)
+            return
+        context.user_data.update(flow="addid_code",
+                                 draft={"mode": "addid", "created": int(time.time()), "nonce": pending.nonce})
+        await reply(update, context,
+            "Telegram has sent a login code to " + pending.phone + ". Check the Telegram app's official \"Telegram\" chat, "
+            "an SMS, or the account's login email.\n\nSend the code here (digits only). It is used once, is never saved "
+            "or shown, and your message is deleted. /cancel stops.", wait_notice=False)
+        return
+    if int(time.time()) - int(draft.get("created") or 0) > 600:
+        await rt.add_id.cancel()
+        clear_draft(context)
+        await reply(update, context, "This Add ID step expired after 10 minutes. Nothing was added. Start Add ID again.",
+                    wait_notice=False)
+        return
+    nonce = str(draft.get("nonce") or "")
+    try:
+        if step == "addid_code":
+            outcome = await rt.add_id.submit_code(nonce, text)
+        else:
+            outcome = await rt.add_id.submit_password(nonce, text)
+    except AddIdStopped as error:
+        await rt.add_id.cancel()
+        clear_draft(context)
+        await reply(update, context, str(error) + " Nothing was added.", wait_notice=False)
+        return
+    except SafeError as error:
+        await reply(update, context, str(error), wait_notice=False)
+        return
+    if outcome == "password":
+        context.user_data.update(flow="addid_password",
+                                 draft={"mode": "addid", "created": int(time.time()), "nonce": nonce})
+        await reply(update, context,
+            "This account has 2FA. Send its 2FA password as one message.\n\n"
+            "It is used once to sign in, is never saved or shown, and your message is deleted. /cancel stops.",
+            wait_notice=False)
+        return
+    account = outcome["account"]
+    data = account.store.reload()
+    clear_draft(context)
+    if outcome["kept_active_job"]:
+        body = ("SIGNED IN, BUT NOT ATTACHED\n" + account_identity(data) + "\n\n"
+                "This account already has a saved job, so its existing session was kept and the new login was discarded. "
+                "Cancel that job first, then add the ID again. No other device was logged out.")
+    else:
+        body = ("ID ADDED\n" + account_identity(data) + "\n\n"
+                "Protection lock: " + ("ON" if data.get("protection_lock_enabled", True) else "OFF") + "\n"
+                "Security alerts: " + ("ON" if data.get("security_alerts_enabled", True) else "OFF") + "\n"
+                "OTP forward: " + ("ON" if data.get("otp_forward_enabled", True) else "OFF") + "\n\n"
+                "The 2FA password was not saved. No other device was logged out and no other account was changed.")
+    await reply(update, context, body, account_keyboard(account.key, data), show_active=False, wait_notice=False)
 
 
 async def ask_phone(update, context, mode="reset"):
@@ -1862,6 +1960,10 @@ async def _cb_acct(update, context, rt):
     await account_option(update, context, parts[1], parts[2])
 
 
+async def _cb_addid(update, context, rt):
+    await addid_action(update, context)
+
+
 async def _cb_addaccount(update, context, rt):
     await addaccount_action(update, context)
 
@@ -2146,7 +2248,7 @@ EXACT_CALLBACKS = {
     "alerts:all_on": _cb_alerts_all, "alerts:all_off": _cb_alerts_all,
     "accounts": _cb_myids, "myids": _cb_myids,
     "dashboard": _cb_dashboard, "addaccount": _cb_addaccount, "removeaccount": _cb_removeaccount,
-    "verify": _cb_verify, "universal": _cb_universal,
+    "verify": _cb_verify, "universal": _cb_universal, "addid": _cb_addid,
     "universal:set": _cb_universal_set, "universal:clear": _cb_universal_clear,
     "autopass": _cb_autopass, "autopass:on": _cb_autopass_on, "autopass:off": _cb_autopass_off,
     "fetchotp": _cb_fetchotp,
@@ -2198,9 +2300,13 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update, context): return
     rt = runtime_of(context)
     step = context.user_data.get("flow")
-    log.info("Owner input step: %s", step if step in ("phone", "password", "password_confirm", "confirm") else "none")
+    log.info("Owner input step: %s", step if step in ("phone", "password", "password_confirm", "confirm", *ADDID_STEPS) else "none")
     text = update.effective_message.text or ""
     draft = context.user_data.get("draft", {})
+    if step in ADDID_STEPS:
+        await erase_input(update)
+        await addid_input(update, context, step, text)
+        return
     if step in ("universal_new", "universal_confirm"):
         await erase_input(update)
         if int(time.time()) - int((draft or {}).get("created") or 0) > 600:
@@ -2298,6 +2404,11 @@ async def document_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await erase_input(update)
         await reply(update, context, "An email step is open for this account. Enter the email or code as text, or /cancel first. No session file was read.")
         return
+    if context.user_data.get("flow") in ADDID_STEPS:
+        await erase_input(update)
+        await reply(update, context, "An Add ID step is open. Send the number, login code or 2FA password as text, or /cancel first. No session file was read.",
+                    wait_notice=False)
+        return
     if not rt.store.data["allow_session_upload"]:
         await reply(update, context, "Session upload is disabled. Use a local file with /session.")
         return
@@ -2334,7 +2445,7 @@ async def document_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @durable_handler
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await allowed(update, context): return
-    if context.user_data.get("flow") in ("password", "password_confirm", "universal_new", "universal_confirm", *EMAIL_STEPS):
+    if context.user_data.get("flow") in ("password", "password_confirm", "universal_new", "universal_confirm", "addid_password", *EMAIL_STEPS):
         await text_input(update, context)  # A password may legitimately start with /.
     else:
         await reply(update, context, "Use /resetpassword or send your own .session document directly.")
@@ -2369,6 +2480,7 @@ async def on_startup(app: Application):
             BotCommand("otpfwd", "Official-message forwarding switches per account"),
             BotCommand("accounts", "Alias for My IDs"),
             BotCommand("addaccount", "Add another account I own"),
+            BotCommand("addid", "Add an ID with number, login code and 2FA password"),
             BotCommand("verify", "Verify selected account without a reset"),
             BotCommand("status", "Live status for selected account"),
             BotCommand("check", "Check selected account's saved job"),
@@ -2401,6 +2513,11 @@ async def on_startup(app: Application):
             ThreadPoolExecutor(max_workers=24, thread_name_prefix="trh-io"))
     except Exception as error:
         log.warning("IO pool resize deferred (%s)", type(error).__name__)
+    # v2.54: a login that was open when the process stopped can never be resumed.
+    try:
+        rt.add_id.sweep_orphans()
+    except Exception as error:
+        log.warning("Add ID startup sweep skipped (%s)", type(error).__name__)
     # v2.45i: no background task may stay dead. Each one is re-entered by
     # supervisor.supervised() after any death; restarts are counted in
     # task_health.json (class names only) and shown in the private status.
@@ -2659,7 +2776,7 @@ def main():
                 ("protection", protection_command), ("lock", lock_command), ("unlock", unlock_command),
                 ("autolock", autolock_command), ("otpfwd", otpfwd_command),
                 ("email", email_command),
-                ("addaccount", addaccount_command), ("verify", verify_command),
+                ("addaccount", addaccount_command), ("addid", addid_command), ("verify", verify_command),
                 ("removeaccount", removeaccount_command), ("setpassword", setpassword_command),
                 ("removeid", removeid_command), ("removesession", removesession_command),
                 ("universal", universal_command), ("autopass", autopass_command),
