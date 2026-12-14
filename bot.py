@@ -48,7 +48,7 @@ from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, B
 from otp_fetch import age_text, fetch_latest_otp
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.52"
+VERSION = "2.53"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -2404,6 +2404,14 @@ async def on_startup(app: Application):
     # v2.45i: no background task may stay dead. Each one is re-entered by
     # supervisor.supervised() after any death; restarts are counted in
     # task_health.json (class names only) and shown in the private status.
+    # v2.53: owner-authorised one-shot logout of this bot's OWN session for the
+    # profile keys in LOGOUT_BOT_SESSIONS. It runs before any worker starts, so no
+    # other task can be using that session. Other devices are never touched.
+    try:
+        from session_logout import run_one_shot_logouts
+        await run_one_shot_logouts(rt)
+    except Exception as error:
+        log.warning("One-shot bot-session logout could not run (%s)", type(error).__name__)
     from supervisor import supervised
     _health = rt.store.root / "task_health.json"
 

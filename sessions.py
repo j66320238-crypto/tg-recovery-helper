@@ -1166,7 +1166,8 @@ class SessionManager:
             raise SafeError("This profile has an active saved job. Use another profile for another account.")
         self.checked_path(name)
         await self.close()
-        self.store.update(session_name=name, library="", registered=False, owner_phone="", detected_user_id=0, detected_phone="")
+        self.store.update(session_name=name, library="", registered=False, owner_phone="", detected_user_id=0, detected_phone="",
+                          bot_session_logout_at=0)
 
     def _runtime_copy(self, source: Path, library: str) -> Path:
         # Each adapter gets an independent copy. Opening a wrong format must not

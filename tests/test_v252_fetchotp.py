@@ -359,7 +359,7 @@ class FetchUiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Telegram code", line)
 
     def test_command_is_registered_and_documented(self):
-        self.assertEqual(bot.VERSION, "2.52")
+        self.assertGreaterEqual(tuple(int(part) for part in bot.VERSION.split(".")), (2, 52))
         self.assertIn("/fetchotp", bot.HELP)
         self.assertLessEqual(len(bot.HELP), 3596)
         self.assertIn('("fetchotp", fetchotp_command)', inspect.getsource(bot.main))

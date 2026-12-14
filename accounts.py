@@ -52,6 +52,8 @@ class AccountContext:
         base = data["label"] or "Account"
         uid = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
         if uid:
+            if not data.get("session_name") and data.get("bot_session_logout_at"):
+                return f"{base} | ID {uid} (bot session logged out)"
             return f"{base} | ID {uid}" + ("" if data["registered"] else " (phone unverified)")
         return f"{base} | no session verified"
 

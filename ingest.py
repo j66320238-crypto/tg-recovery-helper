@@ -120,7 +120,8 @@ class SessionRouter:
                     if pinned and pinned != uid:
                         raise SafeError("This verified profile belongs to a different account. No existing account was overwritten.")
                     previous_fields = {key: data[key] for key in
-                                       ("session_name", "library", "detected_user_id", "detected_phone", "registered", "owner_phone", "account_user_id")}
+                                       ("session_name", "library", "detected_user_id", "detected_phone", "registered", "owner_phone",
+                                        "account_user_id", "bot_session_logout_at")}
                     name = "sessions/auto_" + secrets.token_hex(10) + ".session"
                     new_path = account.store.root / name
                     shutil.copyfile(source_copy, new_path)
@@ -128,7 +129,7 @@ class SessionRouter:
                     await account.sessions.close()
                     account.store.update(
                         session_name=name, library=library, detected_user_id=uid, account_user_id=uid,
-                        detected_phone=phone, owner_phone=phone, registered=True,
+                        detected_phone=phone, owner_phone=phone, registered=True, bot_session_logout_at=0,
                     )
                     self.registry.select(account.key)
                     self.registry.assert_unique(account.key)

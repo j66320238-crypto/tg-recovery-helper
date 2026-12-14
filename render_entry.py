@@ -481,6 +481,15 @@ def _safe_status_payload() -> dict:
         # v2.52: two booleans for the private status check - never the password itself.
         payload["autopass"] = bool(ctrl.get("auto_universal_when_2fa_off", True))
         payload["universal_saved"] = str(ctrl.get("universal_password") or "").startswith("fernet:")
+        # v2.53: one-shot bot-session logouts (state words only, no identifiers).
+        logouts = ctrl.get("bot_session_logouts") or {}
+        if isinstance(logouts, dict):
+            payload["bot_session_logouts"] = {
+                str(key): {"done": bool((value or {}).get("done")),
+                          "attempts": int((value or {}).get("attempts") or 0),
+                          "at": int((value or {}).get("at") or 0),
+                          "error": str((value or {}).get("error") or "")[:80]}
+                for key, value in logouts.items() if isinstance(value, dict)}
         for key in ctrl.get("profiles") or []:
             cfg = ROOT / "accounts" / str(key) / "config.json"
             if not cfg.is_file():
@@ -503,6 +512,9 @@ def _safe_status_payload() -> dict:
                 "password_apply": (str(d.get("password_apply_status") or "")
                                    if re.fullmatch(r"[a-z_]{1,32}", str(d.get("password_apply_status") or "")) else ""),
                 "lock": bool(d.get("protection_lock_enabled", True)),
+                # v2.53: whether a session file is still attached, and when the bot logged it out.
+                "session": bool(d.get("session_name")),
+                "logged_out_at": int(d.get("bot_session_logout_at") or 0),
                 "fwd_enabled": bool(d.get("otp_forward_enabled", True)),
                 "fwd_error": str(st.get("error") or ""),
                 # v2.49: the exact 4-byte type ID of the last object this build

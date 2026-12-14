@@ -63,10 +63,14 @@ DEFAULTS: dict[str, Any] = {
     "api_hash": "",
     "owner_id": 0,
     "owner_ui_state": {},
+    # v2.53: one-shot bot-session logouts already handled: {profile key: {attempts, done, at, error}}.
+    "bot_session_logouts": {},
     "owner_phone": "",
     "registered": False,
     "session_name": "",
     "library": "",
+    # v2.53: when the bot logged out its OWN session for this profile (owner request).
+    "bot_session_logout_at": 0,
     "reset_status": "idle",
     "reset_started_at": 0,
     "reset_until_date": 0,
