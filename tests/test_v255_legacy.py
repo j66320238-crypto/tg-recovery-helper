@@ -249,6 +249,53 @@ class EveryEntryTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- 3
+class RealClientPathTests(unittest.IsolatedAsyncioTestCase):
+    """The whole Telethon path the forwarder uses, with no network: a real
+    TelegramClient whose single request is answered with legacy bytes."""
+
+    async def client_gets_legacy_messages(self, payload: bytes, limit=5):
+        from telethon import TelegramClient
+        from telethon.sessions import MemorySession
+        from telethon.tl.types import InputPeerUser
+        client = TelegramClient(MemorySession(), 12345, "a" * 32)
+        result = BinaryReader(payload).tgread_object()
+        requests = []
+
+        async def fake_call(sender, request, ordered=False, **kwargs):
+            requests.append((type(request).__name__, getattr(request, "limit", None)))
+            return result
+
+        client._call = fake_call
+        got = await client.get_messages(InputPeerUser(777000, 0), limit=limit)
+        return got, requests
+
+    async def test_get_messages_returns_a_real_message_from_an_old_slice(self):
+        message = (struct.pack("<IIi", MSG_L216, 1 << 8, 0) + struct.pack("<i", 45770)
+                   + peer_user(777000) + peer_user(777000)
+                   + struct.pack("<i", 1797290000) + tl_string("Telegram code: 12345"))
+        payload = (struct.pack("<Ii", 0x0B446AE3, 1) + vec([message]) + vec([]) + vec([user_layer216()]))
+        got, requests = await self.client_gets_legacy_messages(payload)
+        self.assertEqual([type(m).__name__ for m in got], ["Message"])
+        self.assertEqual(got[0].id, 45770)
+        self.assertEqual(got[0].message, "Telegram code: 12345")
+        self.assertEqual(got[0].date, at(1797290000))
+        self.assertEqual((got[0].chat_id, got[0].sender_id, got[0].out), (777000, 777000, False))
+        self.assertEqual(requests[0], ("GetHistoryRequest", 5))
+
+    async def test_without_the_shim_the_same_request_fails_as_before(self):
+        from telethon.errors import TypeNotFoundError
+        message = (struct.pack("<IIi", MSG_L216, 1 << 8, 0) + struct.pack("<i", 45770)
+                   + peer_user(777000) + peer_user(777000)
+                   + struct.pack("<i", 1797290000) + tl_string("Telegram code: 12345"))
+        payload = (struct.pack("<Ii", 0x0B446AE3, 1) + vec([message]) + vec([]) + vec([user_layer216()]))
+        saved = {cid: tlobjects.pop(cid) for cid in (0x0B446AE3, MSG_L216, USER_L216)}
+        try:
+            with self.assertRaises(TypeNotFoundError):
+                await self.client_gets_legacy_messages(payload)
+        finally:
+            tlobjects.update(saved)
+
+
 def message_layer216(mid=45770, text="Telegram code: 12345") -> bytes:
     """message#9815cec8 with from_id, a reply_markup and entities."""
     flags = (1 << 8) | (1 << 6) | (1 << 7)
