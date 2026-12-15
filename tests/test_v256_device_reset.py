@@ -20,7 +20,8 @@ from unittest.mock import AsyncMock, patch
 import bot
 import owner_ops
 from accounts import ACCOUNT_FIELDS
-from dashboard import account_keyboard
+from dashboard import account_keyboard, account_screen
+from login_guard import guard_state
 from device_reset import (FRESH_FALLBACK_WAIT, FRESH_MARGIN, FRESH_SECONDS, MAX_FRESH_ATTEMPTS,
                           MAX_OTHER_ATTEMPTS, STATE_KEY, DeviceResetService, confirm_screen,
                           device_reset_state, fresh_wait, is_fresh_refusal, other_wait, pending_line)
@@ -760,6 +761,55 @@ class PasswordApplyRetryTests(unittest.IsolatedAsyncioTestCase):
         await self.engine._apply(self.adapter)
         self.assertEqual(device_reset_state(self.store.reload())["status"], "idle")
         self.assertIn("could not be confirmed (FloodWaitError)", self.store.reload()["notices"][-1])
+
+class DeadSessionDisplayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.controller = Store(self.root)
+        self.controller.update(owner_id=1234, api_id=12345, api_hash="a" * 32)
+        self.rt = bot.Runtime(self.controller)
+        self.a = self.rt.current
+        self.a.store.update(account_user_id=7777, detected_user_id=7777, registered=True,
+                            owner_phone="+911234567890", detected_phone="+911234567890",
+                            session_name="sessions/fake.session", library="telethon")
+
+    async def asyncTearDown(self):
+        await self.rt.registry.close()
+        self.temp.cleanup()
+
+    def screen(self):
+        return account_screen(self.a, 1800000000)[0]
+
+    async def test_dashboard_says_the_session_is_not_logged_in(self):
+        self.a.store.update(otp_forward_state={"error": "AuthKeyUnregisteredError"})
+        text = self.screen()
+        self.assertIn("NOT LOGGED IN", text)
+        self.assertIn("AuthKeyUnregisteredError", text)
+        self.assertIn("NEW session file", text)
+
+    async def test_no_banner_for_other_errors_or_a_disabled_forwarder(self):
+        for state, enabled in (({"error": "FloodWaitError"}, True),
+                               ({"error": "AuthKeyUnregisteredError"}, False)):
+            with self.subTest(state=state, enabled=enabled):
+                self.a.store.update(otp_forward_state=state, otp_forward_enabled=enabled)
+                self.assertNotIn("NOT LOGGED IN", self.screen())
+
+    async def test_protection_lock_records_the_real_reason(self):
+        self.a.sessions.ensure = AsyncMock(side_effect=SafeError(
+            "This Telethon session is not logged in. Provide a valid existing session of your own account."))
+        await self.rt.guard.poll_account(self.a)
+        self.assertEqual(guard_state(self.a.store.reload())["error"], "SessionNotLoggedIn")
+        self.a.store.update(otp_forward_state={}, otp_forward_enabled=False)
+        self.assertIn("NOT LOGGED IN", self.screen())
+
+    async def test_a_profile_mismatch_is_still_not_called_a_dead_session(self):
+        self.a.store.update(account_user_id=8888, detected_user_id=8888)
+        self.a.sessions.me = NS(id=7777)
+        self.a.sessions.ensure = AsyncMock(return_value=NS())
+        await self.rt.guard.poll_account(self.a)
+        self.assertEqual(guard_state(self.a.store.reload())["error"], "SafeError")
+        self.assertNotIn("NOT LOGGED IN", self.screen())
 
 
 class StatusTests(unittest.TestCase):

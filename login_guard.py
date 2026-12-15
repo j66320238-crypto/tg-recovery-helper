@@ -317,8 +317,13 @@ class LoginGuard:
         delay = retry_delay(error)
         if "freshreset" in type(error).__name__.lower():
             delay = max(60, current_created_at + 86400 - int(self.clock()) + 5) if current_created_at else 3600
+        name = type(error).__name__[:80]
+        if isinstance(error, SafeError) and "not logged in" in str(error).lower():
+            # v2.56: the real reason, not the wrapper class (same rule as
+            # sessions.session_is_dead; inlined to keep the import one-way).
+            name = "SessionNotLoggedIn"
         state["notify_retry_at" if delivery else "retry_at"] = int(self.clock()) + delay
-        state["delivery_error" if delivery else "error"] = type(error).__name__[:80]
+        state["delivery_error" if delivery else "error"] = name
         self._save(account, state)
         log.warning("Protection %s deferred (%s); no identifiers or exception values logged",
                     "delivery" if delivery else "check", type(error).__name__)

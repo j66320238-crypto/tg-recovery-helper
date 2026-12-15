@@ -199,6 +199,13 @@ def _log_tail(root: Path, lines: int = 40, skip: int = 0) -> list:
         return []
 
 
+def dead_session_class(name) -> bool:
+    """Same rule as sessions.dead_session_class (kept local: no bot imports here)."""
+    low = str(name or "").lower()
+    return any(word in low for word in ("authkey", "sessionrevoked", "sessionexpired", "userdeactivated",
+                                        "sessionnotloggedin"))
+
+
 def _safe_word(value) -> str:
     """An error CLASS only (never a message, code or identifier)."""
     text = str(value or "")[:80]
@@ -543,6 +550,11 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "alerts_error": _safe_word(alerts.get("error")),
                 "email_error": _safe_word(email.get("error")),
                 "notices_pending": len(notices),
+                # v2.56: Telegram no longer accepts this account's session.
+                "session_dead": any(
+                    dead_session_class((state or {}).get("error"))
+                    for state in ((st if isinstance(st, dict) else {}) if d.get("otp_forward_enabled", True) else {},
+                                  guard)),
                 "reset_status": str(d.get("reset_status") or ""),
                 "phase": str(d.get("phase") or ""),
                 # v2.46.2: deadlines and the last error CLASS only (no values),

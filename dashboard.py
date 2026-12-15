@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
 
 from recovery import remaining
-from sessions import phone_digits
+from sessions import dead_session_class, phone_digits
 from security_alerts import alert_status
 from login_guard import guard_status, other_devices_text
 from login_email import email_lines
@@ -87,6 +87,19 @@ def job_view(data: dict, now: int) -> JobView:
     return JobView("Ready; no reset requested" if data.get("registered") else "Phone verification needed" if data.get("detected_user_id") or data.get("account_user_id") else "Session not added yet")
 
 
+def session_dead_hint(data) -> str:
+    """v2.56: the saved error class that says Telegram ended this account's
+    session (the forwarder's last check, or the protection lock's), or ""."""
+    sources = [data.get("otp_forward_state")] if data.get("otp_forward_enabled", True) else []
+    sources.append(data.get("protection_state"))
+    for raw in sources:
+        if isinstance(raw, dict):
+            name = str(raw.get("error") or "")
+            if dead_session_class(name):
+                return name
+    return ""
+
+
 def account_button(key: str, action: str, text: str) -> Button:
     return Button(text, callback_data=f"acct:{key}:{action}")
 
@@ -151,12 +164,16 @@ def account_screen(account, now: int, *, more: bool = False, master_enabled: boo
     label = " ".join(str(data.get("label") or "Account").split())[:60]
     library = {"telethon": "Telethon", "pyrogram": "Pyrogram"}.get(data.get("library"), "Not detected")
     reset_line = pending_line(data, now)  # v2.56: a scheduled end-other-devices retry
+    dead = session_dead_hint(data)  # v2.56: Telegram ended this session
     lines = [
         "ACCOUNT OPTIONS" if more else "ACCOUNT DASHBOARD", label,
         "Phone: " + phone_number(data), "Telegram ID: " + (str(uid) if uid else "Not detected yet"),
         "Phone verification: " + ("Verified from the live session" if data.get("registered") else "Required before recovery"),
         *(["Universal password: " + ("SET — Reset uses it" if universal_set else "NOT SET — open Universal password")] if universal_set is not None else []),
         "Session format: " + library, *email_lines(data),
+        *([("Session: NOT LOGGED IN — Telegram ended this session (" + dead + "). Nothing can be read or "
+            "changed for this account. Send a NEW session file for this number, or use Add ID "
+            "(number + login code), to make it work again.")] if dead else []),
         "Security alerts: " + alert_status(data, master_enabled),
         "Protection lock: " + guard_status(data),
         other_devices_text(data),

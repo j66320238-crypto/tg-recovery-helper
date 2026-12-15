@@ -50,7 +50,7 @@ from add_id import AddIdService, AddIdStopped
 from device_reset import DeviceResetService, confirm_screen
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.56.1"
+VERSION = "2.56.2"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 

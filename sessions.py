@@ -302,14 +302,21 @@ def retry_seconds(error: Exception) -> int:
     return 3600
 
 
+def dead_session_class(name) -> bool:
+    """v2.56: True when an error CLASS name means Telegram no longer accepts
+    the session (a saved state keeps the class name, not the exception)."""
+    low = str(name or "").lower()
+    return any(word in low for word in ("authkey", "sessionrevoked", "sessionexpired", "userdeactivated",
+                                        "sessionnotloggedin"))
+
+
 def session_is_dead(error: Exception) -> bool:
     """True only when Telegram itself refuses this session, or the adapter
     proved it is not logged in. A dropped connection, a timeout or a rate limit
     is NOT a dead session and must never be mistaken for one."""
     if isinstance(error, SafeError) and "not logged in" in str(error).lower():
         return True
-    name = type(error).__name__.lower()
-    return any(word in name for word in ("authkey", "sessionrevoked", "sessionexpired", "userdeactivated"))
+    return dead_session_class(type(error).__name__)
 
 
 class TelethonAdapter:
