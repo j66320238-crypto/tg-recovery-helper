@@ -49,7 +49,7 @@ from otp_fetch import age_text, fetch_latest_otp
 from add_id import AddIdService, AddIdStopped
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.54"
+VERSION = "2.55"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 

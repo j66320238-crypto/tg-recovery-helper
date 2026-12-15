@@ -30,6 +30,11 @@ signature - ``tests/test_v249_fixes.py`` recomputes every one of them.
 ``install()`` registers the missing parsers next to Telethon's own classes.
 It is idempotent, never touches an existing entry, and only fixed 4-byte type
 IDs and field layouts are involved - no message content and no identifiers.
+
+v2.55: the same ``install()`` now also registers ``tllegacy`` - every other
+constructor Telegram has used in any layer since 46, each verified by its own
+CRC32. The five entries above stay hand-written and are still pinned by
+``tests/test_v249_fixes.py``.
 """
 from __future__ import annotations
 
@@ -226,6 +231,14 @@ def install() -> bool:
         except Exception:  # pragma: no cover - one bad entry must not stop the others
             continue
         added = True
+    try:
+        # v2.55: every OTHER constructor Telegram has used since layer 46.
+        import tllegacy
+
+        if tllegacy.install():
+            added = True
+    except Exception:  # pragma: no cover - never let the table break the shim
+        pass
     return added
 
 
@@ -240,4 +253,10 @@ def registered() -> list:
 
 def summary() -> str:
     """One log line: which legacy constructors are registered."""
-    return ", ".join(NAMES[legacy_id] for legacy_id in registered()) or "none"
+    hand = ", ".join(NAMES[legacy_id] for legacy_id in registered()) or "none"
+    try:
+        import tllegacy
+
+        return f"{hand}; plus {tllegacy.summary()}"
+    except Exception:  # pragma: no cover - the table is optional
+        return hand

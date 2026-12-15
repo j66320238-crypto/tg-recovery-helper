@@ -549,8 +549,28 @@ class TelethonAdapter:
         gone; only ids below the window need a single-id read.
         """
         wanted = {int(i) for i in ids}
-        window = list(await call_once(self, self.client.get_messages, peer,
-                                      limit=_PRESENCE_WINDOW) or [])
+        try:
+            window = list(await call_once(self, self.client.get_messages, peer,
+                                          limit=_PRESENCE_WINDOW) or [])
+        except Exception as error:
+            if type(error).__name__ != "TypeNotFoundError":
+                raise
+            # v2.55: ONE message in this chat that cannot be decoded must not
+            # block the whole read-back. Verify the wanted ids one by one; an
+            # id that cannot be read is reported as still present, so nothing
+            # is ever assumed deleted that was not seen gone.
+            present = []
+            for mid in ids:
+                try:
+                    one = await call_once(self, self.client.get_messages, peer, ids=mid)
+                except Exception as inner:
+                    if type(inner).__name__ != "TypeNotFoundError":
+                        raise
+                    present.append(int(mid))
+                    continue
+                if one is not None and type(one).__name__ != "MessageEmpty":
+                    present.append(int(mid))
+            return present
         seen = {int(getattr(m, "id", 0) or 0) for m in window}
         if not window:
             return []  # the chat shows nothing at all

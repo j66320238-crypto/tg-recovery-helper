@@ -348,7 +348,10 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_notice_explains_common_error_classes(self):
         from otp_forward import explain_error
         self.assertIn("A block between this account", explain_error("YouBlockedUserError"))
-        self.assertIn("newer format", explain_error("TypeNotFoundError"))
+        # v2.55: older API layers are decoded now, so the notice says what is
+        # left: a format this build does not know (older or newer).
+        self.assertIn("format this app does not know", explain_error("TypeNotFoundError"))
+        self.assertIn("retries by itself", explain_error("TypeNotFoundError"))
         self.assertIn("rate limit", explain_error("FloodWaitError"))
         self.assertIn("connection", explain_error("NetworkError"))
         self.assertIn("session", explain_error("AuthKeyUnregisteredError"))

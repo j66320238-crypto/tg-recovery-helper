@@ -97,8 +97,8 @@ def explain_error(name: str) -> str:
                 "lifts the block once through this account's own session and retries. If you "
                 "blocked the target on purpose, turn this account's forwarding OFF in /otpfwd.")
     if "typenotfound" in low:
-        return ("Telegram sent data in a newer format than this app can read. It retries by "
-                "itself; nothing is lost and nothing is deleted.")
+        return ("Telegram sent this data in a format this app does not know (an older or a "
+                "newer API layer). It retries by itself; nothing is lost and nothing is deleted.")
     if "flood" in low or "slowmode" in low or "wait" in low:
         return "Telegram's rate limit is on; it retries by itself after the wait."
     if any(token in low for token in ("network", "timeout", "connection", "serverclosed",
@@ -500,6 +500,7 @@ class OtpForwarder:
                         # A healthy read may clear a reported error, but the notified
                         # class stays: a still-failing flush must not re-notify every cycle.
                         self._clear_reported_error(state, now)
+                        self._clear_unknown_type(state)
                         state.update(cursor=max(state["cursor"], scan.get("high", 0)),
                                      scan={}, last_check=now, retry_at=0)
                         await _io(self._save, account, state)  # Cursor AND queue durable before delivery.
@@ -614,6 +615,16 @@ class OtpForwarder:
         if state["spam_hold"] or (state["pending"] and state["fwd_retry_at"] > now):
             return
         state["error"] = ""
+
+    @staticmethod
+    def _clear_unknown_type(state) -> None:
+        """v2.55: a completed, healthy read means the last undecodable object is
+        gone - it must not stay on the status screen for ever. A forward-side
+        decode failure that is still open keeps its type ID."""
+        if any("TypeNotFound" in str(value) for value in (state["error"], state["delivery_error"])):
+            return
+        state["unknown_type"] = ""
+        state["unknown_type_at"] = 0
 
     @staticmethod
     def _heal(state):

@@ -97,6 +97,44 @@ def _send_code_error(error: Exception) -> SafeError:
     return SafeError(f"Telegram did not send a login code ({name}).")
 
 
+_MIGRATE_ERRORS = ("PhoneMigrateError", "NetworkMigrateError", "UserMigrateError")
+
+
+async def _request(client, call, timeout: float):
+    """Send one login request, following Telegram to another data centre once.
+
+    Telegram answers "this number/account lives on another DC" with a migrate
+    error. Telethon moves the connection there, but with request_retries=1 it
+    does not send the request again: after switching it raises a bare
+    ValueError. Here the request is sent once more - and only when the DC
+    really changed, or when the migrate error itself came through.
+    """
+    def dc_id():
+        return getattr(getattr(client, "session", None), "dc_id", None)
+
+    before = dc_id()
+    for attempt in range(2):
+        try:
+            return await asyncio.wait_for(call(), timeout)
+        except Exception as error:
+            if attempt:
+                raise
+            name = type(error).__name__
+            moved = before is not None and dc_id() not in (None, before)
+            if name in _MIGRATE_ERRORS and not moved:
+                switch = getattr(client, "_switch_dc", None)
+                new_dc = getattr(error, "new_dc", None)
+                if not callable(switch) or not new_dc:
+                    raise
+                await asyncio.wait_for(switch(int(new_dc)), timeout)
+            elif not moved:
+                raise
+            if not client.is_connected():
+                await asyncio.wait_for(client.connect(), timeout)
+            before = dc_id()
+    raise SafeError("Telegram did not answer this step.")
+
+
 def _new_client(path: Path, api_id: int, api_hash: str):
     from telethon import TelegramClient
     return TelegramClient(
@@ -191,7 +229,7 @@ class AddIdService:
 
     async def _me(self, client):
         try:
-            return await asyncio.wait_for(client.get_me(), 30)
+            return await _request(client, lambda: client.get_me(), 30)
         except Exception:
             return None
 
@@ -216,7 +254,7 @@ class AddIdService:
                 client = _new_client(folder / "login", api_id, api_hash)
                 pending.client = client  # Owned by the pending login from here on, so every failure path closes it.
                 await asyncio.wait_for(client.connect(), 45)
-                sent = await asyncio.wait_for(client.send_code_request(cleaned), 60)
+                sent = await _request(client, lambda: client.send_code_request(cleaned), 60)
                 pending.code_hash = str(getattr(sent, "phone_code_hash", "") or "")
                 if not pending.code_hash:
                     raise SafeError("Telegram did not return a login-code reference.")
@@ -239,8 +277,10 @@ class AddIdService:
             try:
                 if not client.is_connected():
                     await asyncio.wait_for(client.connect(), 30)
-                await asyncio.wait_for(
-                    client.sign_in(phone=pending.phone, code=code, phone_code_hash=pending.code_hash), 60)
+                await _request(
+                    client,
+                    lambda: client.sign_in(phone=pending.phone, code=code,
+                                           phone_code_hash=pending.code_hash), 60)
             except Exception as error:
                 name = type(error).__name__
                 if name == "SessionPasswordNeededError":
@@ -280,7 +320,8 @@ class AddIdService:
             try:
                 if not client.is_connected():
                     await asyncio.wait_for(client.connect(), 30)
-                await asyncio.wait_for(client.sign_in(phone=pending.phone, password=password), 60)
+                await _request(
+                    client, lambda: client.sign_in(phone=pending.phone, password=password), 60)
             except Exception as error:
                 name = type(error).__name__
                 if name == "PasswordHashInvalidError":
@@ -301,7 +342,7 @@ class AddIdService:
     async def _finish(self, pending: PendingLogin) -> dict:
         client = pending.client
         try:
-            me = await asyncio.wait_for(client.get_me(), 30)
+            me = await _request(client, lambda: client.get_me(), 30)
             if me is None or getattr(me, "bot", False) or getattr(me, "is_bot", False):
                 raise AddIdStopped("Telegram did not return a signed-in user account.")
             uid, phone = identity_from_user(me)
