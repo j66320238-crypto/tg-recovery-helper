@@ -25,7 +25,8 @@ from device_reset import (FRESH_FALLBACK_WAIT, FRESH_MARGIN, FRESH_SECONDS, MAX_
                           MAX_OTHER_ATTEMPTS, STATE_KEY, DeviceResetService, confirm_screen,
                           device_reset_state, fresh_wait, is_fresh_refusal, other_wait, pending_line)
 from sessions import PyrogramAdapter, TelethonAdapter
-from storage import DEFAULTS, SafeError, Store
+from recovery import RecoveryEngine
+from storage import DEFAULTS, SafeError, Store, Vault
 
 PRIVATE = "PRIVATE-CONTENT 943816 https://example.invalid/login 203.0.113.42"
 OTHER_HASH = 6044665349333333311
@@ -669,6 +670,96 @@ class OwnerOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.record()["t4"]["results"][0]["error"], "PhoneMismatch")
         self.assertEqual(self.check.await_count, 0)
         self.assertEqual(self.controller.reload()["universal_password"], "")
+
+class ApplyAdapter:
+    """A 2FA-OFF account whose session is too new to end other logins."""
+
+    def __init__(self, now, logout_error):
+        self.now, self.logout_error = now, logout_error
+        self.logout_calls = 0
+        self.ended = 1
+
+    async def info(self):
+        from sessions import PasswordInfo
+        return PasswordInfo(False)
+
+    async def set_password(self, password, hint):
+        return True
+
+    async def device_labels(self):
+        return []
+
+    async def reset_other_sessions(self):
+        self.logout_calls += 1
+        raise self.logout_error
+
+    async def authorizations(self):
+        return [NS(authorization_hash=0, created_at=self.now - 7200, current=True),
+                NS(authorization_hash=OTHER_HASH, created_at=self.now - 9000, current=False)]
+
+    async def end_other_devices(self):
+        self.logout_calls += 1
+        return self.ended
+
+
+class PasswordApplyRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.store = Store(self.root)
+        self.vault = Vault(self.root)
+        self.store.update(owner_id=1234, account_user_id=1234, registered=True, owner_phone="+911234567890",
+                          session_name="sessions/fake.session", library="telethon",
+                          pending_new_password=self.vault.seal("job-password"), pending_hint="",
+                          password_apply_status="pending", password_action="reset")
+        self.now = [1800000000]
+        self.adapter = ApplyAdapter(self.now[0], FreshResetAuthorisationForbiddenError())
+        self.engine = RecoveryEngine(self.store, NS(ensure=AsyncMock(return_value=self.adapter)),
+                                     self.vault, lambda: self.now[0])
+
+    async def asyncTearDown(self):
+        self.temp.cleanup()
+
+    def account(self):
+        return NS(key="main", store=self.store, engine=NS(lock=asyncio.Lock()), label=lambda: "Account test",
+                  sessions=NS(me=NS(id=1234), ensure=AsyncMock(return_value=self.adapter)))
+
+    async def test_password_set_on_a_new_session_schedules_the_device_logout(self):
+        await self.engine._apply(self.adapter)
+        self.assertEqual(self.store.reload()["password_apply_status"], "applied")
+        state = device_reset_state(self.store.reload())
+        self.assertEqual(state["status"], "waiting")
+        self.assertEqual(state["retry_at"], self.now[0] + FRESH_SECONDS - 7200 + FRESH_MARGIN)
+        notice = self.store.reload()["notices"][-1]
+        self.assertIn("PASSWORD RESET DONE", notice)
+        self.assertIn("less than 24 hours old", notice)
+        self.assertIn("automatically at", notice)
+
+    async def test_the_scheduled_logout_runs_by_itself_and_tells_the_owner(self):
+        await self.engine._apply(self.adapter)
+        account = self.account()
+        service = DeviceResetService(NS(keys=lambda: ["main"], get=lambda key=None: account), self.store,
+                                     clock=lambda: self.now[0])
+        self.assertEqual(await service.poll_all(), 0)
+        self.now[0] = device_reset_state(self.store.reload())["retry_at"]
+        self.assertEqual(await service.poll_all(), 1)
+        self.assertEqual(device_reset_state(self.store.reload())["status"], "done")
+        self.assertTrue(self.store.reload()["notices"][-1].startswith("OTHER DEVICES ENDED\n"))
+
+    async def test_an_existing_schedule_is_not_pushed_back(self):
+        self.store.update(**{STATE_KEY: {"status": "waiting", "retry_at": self.now[0] + 60, "attempts": 1,
+                                         "fresh_attempts": 1, "requested_at": self.now[0] - 10,
+                                         "last_error": "FreshResetAuthorisationForbiddenError"}})
+        await self.engine._apply(self.adapter)
+        state = device_reset_state(self.store.reload())
+        self.assertEqual(state["retry_at"], self.now[0] + 60)
+        self.assertEqual(state["attempts"], 1)
+
+    async def test_other_logout_errors_schedule_nothing(self):
+        self.adapter.logout_error = FloodWaitError()
+        await self.engine._apply(self.adapter)
+        self.assertEqual(device_reset_state(self.store.reload())["status"], "idle")
+        self.assertIn("could not be confirmed (FloodWaitError)", self.store.reload()["notices"][-1])
 
 
 class StatusTests(unittest.TestCase):

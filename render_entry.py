@@ -199,6 +199,12 @@ def _log_tail(root: Path, lines: int = 40, skip: int = 0) -> list:
         return []
 
 
+def _safe_word(value) -> str:
+    """An error CLASS only (never a message, code or identifier)."""
+    text = str(value or "")[:80]
+    return text if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", text) else ""
+
+
 def _task_health(root: Path) -> dict:
     # Background-task restart counters written by supervisor.py (class names
     # only, never values). PRIVATE /api/status only.
@@ -515,6 +521,10 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
             reset_retry = reset.get("retry_at")
             reset_retry = reset_retry if isinstance(reset_retry, int) and not isinstance(reset_retry, bool) else 0
             reset_error = str(reset.get("last_error") or "")[:80]
+            guard = d.get("protection_state") if isinstance(d.get("protection_state"), dict) else {}
+            alerts = d.get("security_alerts_state") if isinstance(d.get("security_alerts_state"), dict) else {}
+            email = d.get("email_info") if isinstance(d.get("email_info"), dict) else {}
+            notices = d.get("notices") if isinstance(d.get("notices"), list) else []
             payload["accounts"].append({
                 "key": str(key),
                 "label": str(d.get("label") or ""),
@@ -527,6 +537,12 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "devreset": (reset_status_word if re.fullmatch(r"[a-z]{1,12}", reset_status_word) else ""),
                 "devreset_retry_at": reset_retry,
                 "devreset_error": (reset_error if re.fullmatch(r"[A-Za-z0-9_]{0,80}", reset_error) else ""),
+                # v2.56: the other saved workers' error classes, so one account's
+                # state can be read without the bot chat.
+                "guard_error": _safe_word(guard.get("error")),
+                "alerts_error": _safe_word(alerts.get("error")),
+                "email_error": _safe_word(email.get("error")),
+                "notices_pending": len(notices),
                 "reset_status": str(d.get("reset_status") or ""),
                 "phase": str(d.get("phase") or ""),
                 # v2.46.2: deadlines and the last error CLASS only (no values),

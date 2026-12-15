@@ -271,6 +271,38 @@ class RecoveryEngine:
             log.warning("Other-device logout deferred (%s)", type(error).__name__)
             logged_out = (" Other-device logout could not be confirmed (" + type(error).__name__
                           + "); open the Other devices report to verify.")
+            # v2.56: a session younger than 24 hours cannot end other logins yet.
+            # The same timed retry as the "End other devices" button takes over, so
+            # a new password is never left with the old devices still logged in.
+            try:
+                from device_reset import (STATE_KEY as DEVICE_RESET_KEY, device_reset_state,
+                                          fresh_wait, is_fresh_refusal)
+                if is_fresh_refusal(error):
+                    now = self.now()
+                    state = device_reset_state(self.store.reload())
+                    if not (state["status"] == "waiting" and state["retry_at"] > now):
+                        created = 0
+                        try:
+                            for item in await asyncio.wait_for(adapter.authorizations(), 40):
+                                if getattr(item, "current", False):
+                                    created = int(getattr(item, "created_at", 0) or 0)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            created = 0
+                        wait = fresh_wait(created, now)
+                        state.update(status="waiting", requested_at=now, retry_at=now + wait, attempts=1,
+                                     fresh_attempts=1, other_attempts=0, done_at=0, ended=0,
+                                     last_error=type(error).__name__[:80], created_at=created)
+                        self.store.update(**{DEVICE_RESET_KEY: state})
+                        logged_out = (" Telegram will not log out the other devices yet because this bot session "
+                                      "is less than 24 hours old. The bot will do it automatically at "
+                                      + when(now + wait) + " (in " + remaining(now + wait, now)
+                                      + ") and tell you the result.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as schedule_error:
+                log.warning("Other-device retry could not be scheduled (%s)", type(schedule_error).__name__)
         title = "PASSWORD SET DONE" if data.get("password_action") == "set" else "PASSWORD RESET DONE"
         source = (" Applied: your saved UNIVERSAL password (auto-apply is ON; /autopass off keeps a job's own password)."
                   if universal else "")
