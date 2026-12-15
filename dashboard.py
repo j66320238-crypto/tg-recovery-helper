@@ -16,6 +16,7 @@ from sessions import phone_digits
 from security_alerts import alert_status
 from login_guard import guard_status, other_devices_text
 from login_email import email_lines
+from device_reset import pending_line
 
 PAGE_SIZE = 5
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
@@ -109,6 +110,7 @@ def account_keyboard(key: str, data: dict, *, more: bool = False) -> Markup:
     rows += [
         [account_button(key, "email", "Email"), account_button(key, "spam", "SpamBot check")],
         [account_button(key, "alerts", "Security alerts"), account_button(key, "devices", "Other devices")],
+        [account_button(key, "devreset", "End other devices")],
         [account_button(key, "guard", "Protection lock"), account_button(key, "fetchotp", "Fetch latest OTP")],
         [account_button(key, "more", "More options"), Button("My IDs", callback_data="myids")],
         [Button("Main menu", callback_data="home")],
@@ -148,6 +150,7 @@ def account_screen(account, now: int, *, more: bool = False, master_enabled: boo
     uid = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
     label = " ".join(str(data.get("label") or "Account").split())[:60]
     library = {"telethon": "Telethon", "pyrogram": "Pyrogram"}.get(data.get("library"), "Not detected")
+    reset_line = pending_line(data, now)  # v2.56: a scheduled end-other-devices retry
     lines = [
         "ACCOUNT OPTIONS" if more else "ACCOUNT DASHBOARD", label,
         "Phone: " + phone_number(data), "Telegram ID: " + (str(uid) if uid else "Not detected yet"),
@@ -157,6 +160,7 @@ def account_screen(account, now: int, *, more: bool = False, master_enabled: boo
         "Security alerts: " + alert_status(data, master_enabled),
         "Protection lock: " + guard_status(data),
         other_devices_text(data),
+        *([reset_line] if reset_line else []),
         "", "Saved job: " + view.title,
     ]
     if view.deadline:

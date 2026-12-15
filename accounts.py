@@ -36,7 +36,7 @@ ACCOUNT_FIELDS = (
     "security_alerts_enabled", "security_alerts_state",
     "otp_forward_enabled", "otp_forward_state",
     "protection_lock_enabled", "protection_generation", "protection_state",
-    "email_info", "login_email_change", "password_action",
+    "email_info", "login_email_change", "password_action", "device_reset_state",
 )
 
 

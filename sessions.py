@@ -429,6 +429,64 @@ class TelethonAdapter:
         safe_hash = int(hash_key(authorization_hash))  # Refuse zero/current hash.
         return await self.client(functions.account.ResetAuthorizationRequest(hash=safe_hash))
 
+    async def end_other_devices(self) -> int:
+        """v2.56 owner button: log out every OTHER device in ONE request; this
+        session is kept. Returns how many other authorizations existed before
+        it. A refusal (e.g. FRESH_RESET_AUTHORISATION_FORBIDDEN for a session
+        younger than 24 hours) is raised so the caller schedules its own retry."""
+        from telethon import functions
+        before = await call_once(self, self.client, functions.account.GetAuthorizationsRequest())
+        others = [item for item in getattr(before, "authorizations", [])
+                  if not getattr(item, "current", False)]
+        if not others:
+            return 0
+        await call_once(self, self.client, functions.auth.ResetAuthorizationsRequest())
+        ended = len(others)
+        try:
+            after = await call_once(self, self.client, functions.account.GetAuthorizationsRequest())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return ended  # The request was accepted; the re-read is only a check.
+        for item in getattr(after, "authorizations", []):
+            if getattr(item, "current", False):
+                continue
+            hash_value = int(getattr(item, "hash", 0) or 0)
+            if not hash_value:
+                continue
+            try:
+                await call_once(self, self.client, functions.account.ResetAuthorizationRequest(hash=hash_value))
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning("One remaining device could not be logged out (%s)", type(error).__name__)
+        try:
+            final = await call_once(self, self.client, functions.account.GetAuthorizationsRequest())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return ended
+        left = [item for item in getattr(final, "authorizations", []) if not getattr(item, "current", False)]
+        return max(0, ended - len(left))  # Only a confirmed absence is counted as ended.
+
+    async def check_password(self, password: str) -> bool:
+        """v2.56 read-only: True when `password` is this account's current 2FA
+        password. Nothing is changed; a wrong password only fails the check."""
+        from telethon import functions, password as pwd_mod
+        current = await call_once(self, self.client, functions.account.GetPasswordRequest())
+        if not getattr(current, "has_password", False):
+            raise SafeError("This account has no 2FA password, so a password cannot be checked.")
+        try:
+            await call_once(self, self.client, functions.auth.CheckPasswordRequest(
+                password=pwd_mod.compute_check(current, password)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if type(error).__name__ in ("PasswordHashInvalidError", "PasswordHashInvalid"):
+                return False
+            raise
+        return True
+
     async def passkeys(self) -> list[PasskeyInfo]:
         """List THIS account's login passkeys (name and creation time only)."""
         from telethon import functions
@@ -895,6 +953,64 @@ class PyrogramAdapter:
         from pyrogram import raw
         safe_hash = int(hash_key(authorization_hash))
         return await self.client.invoke(raw.functions.account.ResetAuthorization(hash=safe_hash))
+
+    async def end_other_devices(self) -> int:
+        """v2.56 owner button: log out every OTHER device in ONE request; this
+        session is kept. Returns how many other authorizations existed before
+        it. A refusal is raised so the caller schedules its own retry."""
+        from pyrogram import raw
+        before = await call_once(self, self.client.invoke, raw.functions.account.GetAuthorizations())
+        others = [item for item in getattr(before, "authorizations", [])
+                  if not getattr(item, "current", False)]
+        if not others:
+            return 0
+        await call_once(self, self.client.invoke, raw.functions.auth.ResetAuthorizations())
+        ended = len(others)
+        try:
+            after = await call_once(self, self.client.invoke, raw.functions.account.GetAuthorizations())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return ended  # The request was accepted; the re-read is only a check.
+        for item in getattr(after, "authorizations", []):
+            if getattr(item, "current", False):
+                continue
+            hash_value = int(getattr(item, "hash", 0) or 0)
+            if not hash_value:
+                continue
+            try:
+                await call_once(self, self.client.invoke, raw.functions.account.ResetAuthorization(hash=hash_value))
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning("One remaining device could not be logged out (%s)", type(error).__name__)
+        try:
+            final = await call_once(self, self.client.invoke, raw.functions.account.GetAuthorizations())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return ended
+        left = [item for item in getattr(final, "authorizations", []) if not getattr(item, "current", False)]
+        return max(0, ended - len(left))  # Only a confirmed absence is counted as ended.
+
+    async def check_password(self, password: str) -> bool:
+        """v2.56 read-only: True when `password` is this account's current 2FA
+        password. Nothing is changed; a wrong password only fails the check."""
+        from pyrogram import raw
+        from pyrogram.utils import compute_password_check
+        current = await call_once(self, self.client.invoke, raw.functions.account.GetPassword())
+        if not getattr(current, "has_password", False):
+            raise SafeError("This account has no 2FA password, so a password cannot be checked.")
+        try:
+            await call_once(self, self.client.invoke, raw.functions.auth.CheckPassword(
+                password=compute_password_check(current, password)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if type(error).__name__ in ("PasswordHashInvalidError", "PasswordHashInvalid"):
+                return False
+            raise
+        return True
 
     async def passkeys(self) -> list[PasskeyInfo]:
         """List THIS account's login passkeys; needs a newer library layer."""

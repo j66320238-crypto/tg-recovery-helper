@@ -47,9 +47,10 @@ from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, B
                         boost_account, format_report, parse_target)
 from otp_fetch import age_text, fetch_latest_otp
 from add_id import AddIdService, AddIdStopped
+from device_reset import DeviceResetService, confirm_screen
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.55"
+VERSION = "2.56"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -179,6 +180,8 @@ class Runtime:
         self.guard_task = None
         self.email = LoginEmailService(self.registry, self.store)
         self.otp_forward = OtpForwarder(self.registry, self.store)
+        self.device_reset = DeviceResetService(self.registry, self.store)  # v2.56: End other devices + retry
+        self.device_reset_task = None
         self.backup = AutoBackup(self.registry, self.store)
 
         async def _official_message_seen(account):
@@ -588,18 +591,20 @@ HELP = (
     "Commands affect only the displayed account; switching never stops other timers. Re-uploading an account with an active job "
     "keeps its session and timer.\n\n"
     "AUTO-BACKUPS\n"
-    "Every few hours the bot mails this chat a full-folder zip (code, config, account states and sessions — never the virtualenv) "
-    "with a session status list: which accounts have a session file and which do not. /backup builds one on demand; only the last "
-    "few zips stay on the server — download the latest somewhere safe, it is the complete restore package. Each zip is read back "
-    "and CRC-tested before it is mailed; a package that fails the check is not sent, and you are told why.\n\n"
-    "My IDs lists saved phone numbers and Telegram IDs. Tap an account for its timer and options. Refresh only recalculates the "
-    "displayed snapshot; it does not send a reset. Times are shown in IST and UTC. Offline time still counts: remaining time is "
-    "the saved Telegram deadline minus now, not seven new days. If the bot is offline when due, completion waits until it runs.\n\n"
+    "Every few hours this chat gets a full-folder zip (code, config, account states, sessions — never the virtualenv) with a "
+    "session status list. /backup builds one now; only the last few zips stay on the server, so download the latest somewhere "
+    "safe: it is the complete restore package. Each zip is CRC-tested before it is mailed.\n\n"
+    "My IDs lists saved numbers and IDs; tap one for its timer and options. Refresh only recalculates the snapshot and sends "
+    "no reset. Times are IST and UTC; offline time counts, and a due job completes when the bot is back.\n\n"
     "SECURITY ALERTS\n"
     "Official service-chat arrivals are checked about every 30 seconds while online. New valid accounts default ON. Alerts contain "
     "only category, account and time — never OTP digits, message text, media or login links. Unrecognized types are generic alerts. "
     "First enable sets a baseline without replaying old messages; later downtime is caught up while Telegram retains them. "
     "/alerts sets all-account or per-account ON/OFF.\n\n"
+    "END OTHER DEVICES\n"
+    "Each account dashboard has this button: it logs out all OTHER devices and keeps the bot session. If Telegram refuses "
+    "because the session is under 24 hours old, the bot retries by itself when the wait ends and tells you; the same screen "
+    "cancels the retry. No password changes.\n\n"
     "PROTECTION LOCK\n"
     "Default ON for every own-account profile; stays ON until manually OFF, including after seven days. Existing sessions at enable "
     "time and this bot session stay trusted and are never logged out. New active sessions are individually revoked while ON, and new "
@@ -607,10 +612,10 @@ HELP = (
     "NEW login is also a target: /unlock first, then /lock after; /autolock re-arms by itself after your set time (default 60s). "
     "Fetch OTP works only while the lock is OFF. Alert switches never disable the lock.\n\n"
     "LOGIN EMAIL\n"
-    "/email (and dashboards) show Login email plus a separate 2FA recovery-email status. Only an EXISTING login email can be changed: "
-    "enter the new address, press Send code, then enter the code EMAILED to it. NOT SET means no sign-in/SMS setup is started; use the "
-    "official app if offered. Login email is NOT the 2FA recovery email and never bypasses password recovery. Address/code pass through "
-    "this private chat; codes are never echoed or saved. Sensitive password phases block changes; Telegram limits apply.\n\n"
+    "/email (and dashboards) show Login email plus a separate 2FA recovery-email status. Only an EXISTING login email can be "
+    "changed: enter the new address, press Send code, then enter the code EMAILED to it. NOT SET means no sign-in/SMS setup is "
+    "started. Login email is NOT the 2FA recovery email and never bypasses password recovery. Address/code pass through this "
+    "private chat; codes are never echoed or saved.\n\n"
 )
 @durable_handler
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -685,7 +690,8 @@ async def devices_action(update, context, key):
     text = await rt.guard.device_report(account)
     rows = await rt.guard.passkey_snapshot(account)
     buttons = [[Button("Refresh devices", callback_data=f"acct:{key}:devices"),
-                Button("Protection lock", callback_data=f"acct:{key}:guard")]]
+                Button("Protection lock", callback_data=f"acct:{key}:guard")],
+               [Button("End ALL other devices", callback_data=f"acct:{key}:devreset")]]
     for index, (_kid, name, _created) in enumerate((rows or [])[:6], 1):
         buttons.append([Button("Remove passkey: " + name,
                                callback_data=f"acct:{key}:pkr:{index}")])
@@ -739,6 +745,29 @@ async def passkey_action(update, context, key, kind, arg):
                     "New ones are auto-removed while the lock is ON.",
                     edit=True, show_active=False, wait_notice=False)
     await devices_action(update, context, key)
+
+
+async def device_reset_action(update, context, key, action):
+    """v2.56: the per-account "End other devices" button.
+
+    `devreset` only shows the confirmation; `devresetc` performs one attempt;
+    `devresetx` forgets a scheduled retry. Every path acts on the key carried
+    by the button, never on whichever account happens to be selected."""
+    rt = runtime_of(context)
+    account = rt.registry.get(key)  # A stale/removed account must never fall back.
+    if action == "devreset":
+        text, keyboard = confirm_screen(account, int(time.time()))
+        await reply(update, context, text, keyboard, edit=True, show_active=False, wait_notice=False)
+        return
+    if action == "devresetx":
+        stopped = await rt.device_reset.cancel(key)
+        text = ("The scheduled retry was cancelled. No device was logged out."
+                if stopped else "There was no scheduled retry. Nothing was changed.")
+        await reply(update, context, text, edit=True, show_active=False, wait_notice=False)
+        return
+    outcome = await rt.device_reset.request(key)
+    await reply(update, context, outcome.title + "\n" + account.label() + "\n\n" + outcome.text,
+                edit=True, show_active=False, wait_notice=False)
 
 
 async def protection_action(update, context, key=None, page=0):
@@ -934,7 +963,8 @@ async def account_option(update, context, key, action):
     actions = {"refresh", "more", "reset", "live", "check", "cancel", "spam", "verify", "session", "remove", "set",
                "alerts", "alerts_on", "alerts_off", "guard", "guard_on", "guard_off", "devices",
                "autolock", "otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold",
-               "email", "emailrefresh", "emailchange", "emailresume", "emailcancel", "fetchotp"}
+               "email", "emailrefresh", "emailchange", "emailresume", "emailcancel", "fetchotp",
+               "devreset", "devresetc", "devresetx"}
     if action not in actions:
         raise SafeError("This account option has expired. Open My IDs again.")
     rt = runtime_of(context)
@@ -943,6 +973,9 @@ async def account_option(update, context, key, action):
         return
     if action == "fetchotp":
         await fetchotp_action(update, context, key)  # Read-only: the selected account is not switched.
+        return
+    if action in ("devreset", "devresetc", "devresetx"):
+        await device_reset_action(update, context, key, action)  # Per-key; the selection is not switched.
         return
     if action in ("otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold"):
         rt.registry.get(key)  # A stale/removed account must never fall back.
@@ -2529,6 +2562,13 @@ async def on_startup(app: Application):
         await run_one_shot_logouts(rt)
     except Exception as error:
         log.warning("One-shot bot-session logout could not run (%s)", type(error).__name__)
+    # v2.56: owner-authorised one-shot read-only probe / password check (OWNER_OPS_ONCE).
+    try:
+        from owner_ops import run_one_shot_ops
+        if await run_one_shot_ops(rt):
+            await rt.flush(app)
+    except Exception as error:
+        log.warning("One-shot owner ops could not run (%s)", type(error).__name__)
     from supervisor import supervised
     _health = rt.store.root / "task_health.json"
 
@@ -2543,6 +2583,8 @@ async def on_startup(app: Application):
     rt.security_task = _spawn("code-free-security-alert-supervisor", lambda: rt.security.worker(app))
     rt.guard_task = _spawn("new-login-protection-supervisor", lambda: rt.guard.worker(app))
     rt.otp_forward_task = _spawn("otp-forward-supervisor", lambda: rt.otp_forward.worker(app))
+    rt.device_reset_task = _spawn("other-devices-reset-worker",
+                                  lambda: rt.device_reset.worker(lambda: rt.flush(app)))
     rt.backup_task = _spawn("auto-backup-zip-mailer", lambda: rt.backup.worker(app))
     rt.time_task = _spawn("server-time-check", rt.time_worker)
     rt.digest_task = _spawn("daily-warning-digest", lambda: rt.digest_worker(app))
@@ -2739,6 +2781,7 @@ def main():
                         await rt.security.poll_all()
                         await rt.guard.poll_all()
                         await rt.otp_forward.poll_all()
+                        await rt.device_reset.poll_all()
                         if (rt.registry.has_notices() or rt.security.has_pending() or rt.guard.has_pending()
                                 or rt.otp_forward.has_pending()):
                             from types import SimpleNamespace

@@ -1,0 +1,221 @@
+"""One-shot, owner-authorised checks for a profile, read once per boot.
+
+`OWNER_OPS_ONCE` holds one JSON object:
+
+    {"id": "v256-a",
+     "ops": [{"op": "probe", "keys": ["<profile key>"]},
+             {"op": "try_universal", "key": "<profile key>", "password": "<2FA password>"},
+             {"op": "try_universal", "tail": "1234", "password": "<2FA password>"}]}
+
+`probe` is read-only: it connects the profile's own session and reports
+booleans, counts, timestamps, the last four phone digits and error classes
+(never a full phone number, ID, message, code or device description).
+`try_universal` checks ONE password against the profile's current 2FA password
+(read-only) and saves it as the encrypted universal password only when
+Telegram confirms it. The profile is named by its key or by the last four
+digits of its saved phone number (`tail`); with `tail` the live session must
+report the same last four digits, and an ambiguous or unknown tail is refused
+before any password is sent.
+
+Every op is recorded under its `id` in the controller state, so the same env
+value on a later boot can never repeat a password attempt. The password is
+never written to state, logs or notices.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+
+from login_guard import guard_state
+from sessions import phone_digits
+from storage import SafeError
+
+log = logging.getLogger(__name__)
+
+ENV_KEY = "OWNER_OPS_ONCE"
+STATE_KEY = "owner_ops_once"
+MAX_IDS = 20
+MAX_OPS = 10
+MAX_KEYS = 10
+_ID = re.compile(r"[A-Za-z0-9_.-]{1,40}\Z")
+_PASSWORD_MAX = 128
+
+
+def _class(error) -> str:
+    return type(error).__name__[:80]
+
+
+async def _probe(rt, key: str) -> dict:
+    out = {"op": "probe", "key": key, "ok": False}
+    try:
+        account = rt.registry.get(key)
+    except Exception as error:
+        out["error"] = _class(error)
+        return out
+    try:
+        data = account.store.reload()
+        out.update(session=bool(data.get("session_name")), library=str(data.get("library") or ""),
+                   registered=bool(data.get("registered")),
+                   reset_status=str(data.get("reset_status") or ""), phase=str(data.get("phase") or ""),
+                   last_error_code=str(data.get("last_error_code") or "")[:80],
+                   has_pending_password=bool(data.get("pending_new_password")),
+                   password_apply=str(data.get("password_apply_status") or ""),
+                   lock=bool(data.get("protection_lock_enabled", True)))
+        forward = data.get("otp_forward_state") or {}
+        if isinstance(forward, dict):
+            out.update(fwd_error=str(forward.get("error") or "")[:80],
+                       spam_hold=bool(forward.get("spam_hold")),
+                       fwd_enabled=bool(data.get("otp_forward_enabled", True)))
+        try:
+            guard = guard_state(data)
+            out.update(guard_error=str(guard["error"]), guard_retry_at=int(guard["retry_at"]),
+                       guard_initialized=bool(guard["initialized"]), guard_armed_at=int(guard["armed_at"]),
+                       guard_other_devices=int(guard["other_devices"]))
+        except SafeError:
+            out["guard_error"] = "InvalidState"
+        async with account.engine.lock:
+            adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+            me = account.sessions.me
+            out["me_ok"] = bool(me)
+            out["phone_tail"] = phone_digits(str(getattr(me, "phone", "") or ""))[-4:] if me else ""
+            target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+            out["id_match"] = bool(target and me and int(me.id) == target)
+            info = await asyncio.wait_for(adapter.info(), 40)
+            out.update(has_password=bool(info.has_password), has_recovery=bool(info.has_recovery),
+                       pending_reset_date=int(info.pending_reset_date or 0),
+                       recovery_email_unconfirmed=bool(info.recovery_email_unconfirmed),
+                       login_email_supported=bool(info.login_email_supported))
+            sessions = await asyncio.wait_for(adapter.authorizations(), 40)
+            others = [item for item in sessions if not getattr(item, "current", False)]
+            current = next((item for item in sessions if getattr(item, "current", False)), None)
+            now = int(time.time())
+            created = int(getattr(current, "created_at", 0) or 0) if current else 0
+            out.update(other_devices=len(others), current_created_at=created,
+                       current_age_s=max(0, now - created) if created else 0)
+        out["ok"] = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        out["error"] = _class(error)
+    return out
+
+
+def _saved_tail(account) -> str:
+    data = account.store.reload()
+    return phone_digits(str(data.get("owner_phone") or data.get("detected_phone") or ""))[-4:]
+
+
+def _resolve_tail(rt, tail: str) -> str:
+    matches = []
+    for key in rt.registry.keys():
+        try:
+            if _saved_tail(rt.registry.get(key)) == tail:
+                matches.append(key)
+        except Exception:
+            continue
+    if len(matches) != 1:
+        raise SafeError("NoSuchAccount" if not matches else "AmbiguousTail")
+    return matches[0]
+
+
+async def _try_universal(rt, key: str, password: str, tail: str = "") -> dict:
+    out = {"op": "try_universal", "key": key, "ok": False, "saved": False}
+    if (not password or "\n" in password or "\r" in password or "\x00" in password
+            or len(password) > _PASSWORD_MAX):
+        out["error"] = "InvalidPasswordInput"
+        return out
+    if tail:
+        if not re.fullmatch(r"\d{4}", tail):
+            out["error"] = "InvalidTail"
+            return out
+        try:
+            key = _resolve_tail(rt, tail)
+        except SafeError as error:
+            out["error"] = str(error)
+            return out
+        out["key"] = key
+    account = None
+    try:
+        account = rt.registry.get(key)
+        async with account.engine.lock:
+            adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+            me = account.sessions.me
+            live_tail = phone_digits(str(getattr(me, "phone", "") or ""))[-4:] if me else ""
+            out["phone_tail"] = live_tail
+            if tail and live_tail != tail:
+                out["error"] = "PhoneMismatch"  # Never send the password to another account.
+                return out
+            correct = bool(await asyncio.wait_for(adapter.check_password(password), 60))
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        out["error"] = _class(error)
+        rt.store.queue("UNIVERSAL PASSWORD NOT SAVED\n\nThe password check for one account could not be "
+                       "completed (" + _class(error) + "). Nothing was changed and no password was saved.")
+        return out
+    out["ok"] = correct
+    if correct:
+        rt.store.update(universal_password=rt.vault.seal(password))
+        password = ""  # Best effort only; Python cannot guarantee memory erasure.
+        out["saved"] = True
+        rt.store.queue("UNIVERSAL PASSWORD SAVED\n\nThe password was confirmed on " + account.label()
+                       + " and is now the saved universal password (encrypted). Reset uses it; /autopass off "
+                       "keeps each job's own password. The password is never shown.")
+        log.info("One-shot password check succeeded; the universal password was saved")
+    else:
+        rt.store.queue("UNIVERSAL PASSWORD NOT SAVED\n\nThat password is not the 2FA password of "
+                       + account.label() + ". Nothing was saved and nothing was changed.")
+        log.info("One-shot password check failed; nothing was saved")
+    return out
+
+
+async def run_one_shot_ops(rt) -> bool:
+    """Run the owner-authorised ops of one env value once, before any worker starts.
+
+    True when something ran, so the caller can deliver the queued notices at once."""
+    raw = os.environ.get(ENV_KEY, "").strip()
+    if not raw:
+        return False
+    try:
+        spec = json.loads(raw)
+    except ValueError:
+        log.warning("One-shot owner ops ignored: the env value is not valid JSON")
+        return False
+    if not isinstance(spec, dict):
+        log.warning("One-shot owner ops ignored: the env value is not a JSON object")
+        return False
+    op_id = str(spec.get("id") or "")
+    ops = spec.get("ops")
+    if not _ID.fullmatch(op_id) or not isinstance(ops, list) or not ops:
+        log.warning("One-shot owner ops ignored: the env value has no usable id or ops")
+        return False
+    store = rt.store
+    record = store.reload().get(STATE_KEY)
+    record = dict(record) if isinstance(record, dict) else {}
+    if op_id in record:
+        log.info("One-shot owner ops already handled for this id; skipped")
+        return False
+    results = []
+    for op in ops[:MAX_OPS]:
+        if not isinstance(op, dict):
+            continue
+        kind = str(op.get("op") or "")
+        if kind == "probe":
+            keys = op.get("keys") if isinstance(op.get("keys"), list) else ([op.get("key")] if op.get("key") else [])
+            for key in keys[:MAX_KEYS]:
+                results.append(await _probe(rt, str(key)))
+        elif kind == "try_universal":
+            results.append(await _try_universal(rt, str(op.get("key") or ""), str(op.get("password") or ""),
+                                               str(op.get("tail") or "")))
+        else:
+            results.append({"op": kind[:20], "error": "UnknownOp"})
+    record[op_id] = {"at": int(time.time()), "results": results}
+    if len(record) > MAX_IDS:
+        for old in sorted(record, key=lambda item: int((record[item] or {}).get("at") or 0))[:len(record) - MAX_IDS]:
+            del record[old]
+    store.update(**{STATE_KEY: record})
+    return True

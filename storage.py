@@ -71,6 +71,8 @@ DEFAULTS: dict[str, Any] = {
     "library": "",
     # v2.53: when the bot logged out its OWN session for this profile (owner request).
     "bot_session_logout_at": 0,
+    # v2.56: owner button "End other devices" and its automatic retry.
+    "device_reset_state": {},
     "reset_status": "idle",
     "reset_started_at": 0,
     "reset_until_date": 0,

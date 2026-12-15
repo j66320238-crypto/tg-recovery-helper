@@ -182,17 +182,19 @@ def _outbound_ip() -> str | None:
     return _OUTBOUND_IP
 
 
-def _log_tail(root: Path, lines: int = 40) -> list:
-    # Last lines of the newest bot log, digits redacted. PRIVATE /api/status only.
-    import re
+def _log_tail(root: Path, lines: int = 40, skip: int = 0) -> list:
+    # Lines of the newest bot log, digits redacted. PRIVATE /api/status only.
+    # `skip` pages backwards (skip that many lines from the very end).
     try:
         candidates = list(root.glob("*.log")) + list(root.glob("logs/*.log"))
         if not candidates:
             return []
         newest = max(candidates, key=lambda p: p.stat().st_mtime)
         with open(newest, "r", encoding="utf-8", errors="replace") as handle:
-            tail = handle.readlines()[-lines:]
-        return [re.sub(r"\d{4,}", "****", ln.rstrip())[:300] for ln in tail]
+            every = handle.readlines()
+        end = max(0, len(every) - max(0, int(skip)))
+        start = max(0, end - max(1, int(lines)))
+        return [re.sub(r"\d{4,}", "****", ln.rstrip())[:300] for ln in every[start:end]]
     except Exception:
         return []
 
@@ -461,14 +463,15 @@ setInterval(tick, 1000); tick();
 </body></html>"""
 
 
-def _safe_status_payload() -> dict:
+def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
     payload: dict = {
         "ok": True,
         "host": "render",
         "heartbeat_age_s": _file_age(ROOT / ".heartbeat"),
         "otp_heartbeat_age_s": _file_age(ROOT / ".otp_heartbeat"),
         "outbound_ip": _outbound_ip(),
-        "bot_log_tail": _log_tail(ROOT),
+        "bot_log_tail": _log_tail(ROOT, max(1, min(2000, int(tail_lines or 40))),
+                                  max(0, min(200000, int(tail_skip or 0)))),
         "task_health": _task_health(ROOT),
         "short_previous_life": _SHORT_LIFE,
         "accounts": [],
@@ -490,15 +493,40 @@ def _safe_status_payload() -> dict:
                           "at": int((value or {}).get("at") or 0),
                           "error": str((value or {}).get("error") or "")[:80]}
                 for key, value in logouts.items() if isinstance(value, dict)}
+        # v2.56: results of the one-shot owner ops (booleans, counts, timestamps,
+        # error classes and the last four phone digits only; never a password).
+        ops = ctrl.get("owner_ops_once") or {}
+        if isinstance(ops, dict):
+            payload["owner_ops_once"] = {
+                str(op_id): {"at": int((value or {}).get("at") or 0),
+                             "results": [item for item in ((value or {}).get("results") or [])
+                                         if isinstance(item, dict)]}
+                for op_id, value in ops.items() if isinstance(value, dict)}
         for key in ctrl.get("profiles") or []:
             cfg = ROOT / "accounts" / str(key) / "config.json"
             if not cfg.is_file():
                 continue
             d = json.loads(cfg.read_text(encoding="utf-8"))
             st = d.get("otp_forward_state") or {}
+            digits = re.sub(r"\D", "", str(d.get("owner_phone") or d.get("detected_phone") or ""))
+            reset = d.get("device_reset_state") or {}
+            reset = reset if isinstance(reset, dict) else {}
+            reset_status_word = str(reset.get("status") or "idle")
+            reset_retry = reset.get("retry_at")
+            reset_retry = reset_retry if isinstance(reset_retry, int) and not isinstance(reset_retry, bool) else 0
+            reset_error = str(reset.get("last_error") or "")[:80]
             payload["accounts"].append({
                 "key": str(key),
                 "label": str(d.get("label") or ""),
+                # v2.56: last four digits only, so an account can be identified
+                # without the private status carrying full phone numbers.
+                "phone_tail": digits[-4:],
+                "registered": bool(d.get("registered")),
+                "library": str(d.get("library") or ""),
+                # v2.56: owner button "End other devices" and its automatic retry.
+                "devreset": (reset_status_word if re.fullmatch(r"[a-z]{1,12}", reset_status_word) else ""),
+                "devreset_retry_at": reset_retry,
+                "devreset_error": (reset_error if re.fullmatch(r"[A-Za-z0-9_]{0,80}", reset_error) else ""),
                 "reset_status": str(d.get("reset_status") or ""),
                 "phase": str(d.get("phase") or ""),
                 # v2.46.2: deadlines and the last error CLASS only (no values),
@@ -595,7 +623,15 @@ class _Handler(BaseHTTPRequestHandler):
             if not token or not hmac.compare_digest(token, expected):
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            self._send_json(200, _safe_status_payload())
+            try:
+                lines = max(1, min(2000, int((parse_qs(parsed.query).get("tail") or ["40"])[0])))
+            except (TypeError, ValueError):
+                lines = 40
+            try:
+                skip = max(0, min(200000, int((parse_qs(parsed.query).get("before") or ["0"])[0])))
+            except (TypeError, ValueError):
+                skip = 0
+            self._send_json(200, _safe_status_payload(lines, skip))
             return
         self._send_json(404, {"error": "not_found"})
 
