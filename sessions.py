@@ -731,6 +731,64 @@ class TelethonAdapter:
         return await self._purge(InputPeerUser(SERVICE_USER_ID, 0), ids, only_own=False,
                                  protect=protect)
 
+    async def clear_service_chat(self, max_id: int, protect=()) -> dict:
+        """v2.57 one-shot: delete every HANDLED message of the official service
+        chat (777000) of THIS account and remove that chat from its list.
+
+        Handled means: id up to `max_id` (the forwarder's cursor) and not in
+        `protect` (queued, held or mid-scan arrivals). Anything newer or
+        protected is left alone, so an arrival that was not forwarded yet is
+        never destroyed. Counts only; no message text is stored or returned.
+        Nothing else is changed."""
+        from telethon import functions
+        from telethon.tl.types import InputPeerUser
+        peer = InputPeerUser(SERVICE_USER_ID, 0)
+        protect = {int(i) for i in protect}
+        visible, offset = set(), 0
+        for _ in range(10):  # bounded: ten pages of 200 messages
+            try:
+                page = await call_once(self, self.client.get_messages, peer, limit=200, offset_id=offset)
+            except Exception as error:
+                if not _peer_retryable(error):
+                    raise
+                page = await call_once(self, self.client.get_messages, SERVICE_USER_ID, limit=200, offset_id=offset)
+            page = [m for m in (page or []) if m is not None and int(getattr(m, "id", 0) or 0) > 0]
+            if not page:
+                break
+            visible.update(int(m.id) for m in page)
+            offset = min(int(m.id) for m in page)
+            if len(page) < 200:
+                break
+        out = {"found": len(visible), "deleted": 0, "left": 0, "untouched": len(visible), "chat_removed": False}
+        if not visible:
+            out["chat_removed"] = True  # nothing in the chat at all: it is not in the list
+            return out
+        ids = sorted(i for i in visible if i <= int(max_id) and i not in protect)
+        out["untouched"] = len(visible) - len(ids)
+        if not ids:
+            return out  # only newer or queued arrivals are in the chat: delete nothing
+        top = max(ids)
+        await call_once(self, self.client.delete_messages, peer, ids)
+        still = await self._ids_still_present(peer, ids)
+        if protect and min(protect) <= top:
+            # A queued arrival lies at or below the newest handled message and a
+            # history wipe takes everything up to that id: never run it here.
+            out["deleted"] = len(ids) - len(still)
+            out["left"] = len(still)
+            return out
+        # The chat itself must leave this account's list, and a delete that
+        # empties the chat can leave a "history cleared" marker behind.
+        await call_once(self, self.client, functions.messages.DeleteHistoryRequest(
+            peer=peer, max_id=top, just_clear=False, revoke=True))
+        still = await self._ids_still_present(peer, ids)
+        out["deleted"] = len(ids) - len(still)
+        out["left"] = len(still)
+        newest = await call_once(self, self.client.get_messages, peer, limit=1)
+        newest = [m for m in (newest or []) if m is not None and int(getattr(m, "id", 0) or 0) > 0]
+        # A message that arrived during the clear re-opens the chat.
+        out["chat_removed"] = not still and not newest
+        return out
+
     async def clear_spambot_chat(self) -> int:
         """Delete the ENTIRE @SpamBot conversation for THIS account."""
         entity = await self.client.get_entity(SPAMBOT_USERNAME)

@@ -624,7 +624,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NOT the 2FA recovery email", bot.HELP)
         self.assertIn("/email", bot.HELP)
         self.assertLessEqual(len(bot.HELP), 3596)  # Must fit one guided English screen (reply cap 3600).
-        self.assertIn(bot.VERSION, ("2.43", "2.44", "2.45", "2.47", "2.48", "2.49", "2.50", "2.51", "2.52", "2.53", "2.54", "2.55", "2.56", "2.56.1", "2.56.2"))
+        self.assertIn(bot.VERSION, ("2.43", "2.44", "2.45", "2.47", "2.48", "2.49", "2.50", "2.51", "2.52", "2.53", "2.54", "2.55", "2.56", "2.56.1", "2.56.2", "2.57"))
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):

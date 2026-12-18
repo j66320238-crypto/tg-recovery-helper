@@ -10,6 +10,10 @@
 `probe` is read-only: it connects the profile's own session and reports
 booleans, counts, timestamps, the last four phone digits and error classes
 (never a full phone number, ID, message, code or device description).
+`clear_service_chat` empties the profile's official service chat (777000) and
+removes that chat from the account's list; only messages the forwarder has
+already handled are deleted, and nothing else (no logout, no password, no other
+chat, no other account) is touched. The profile is named by its exact key.
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -42,6 +46,7 @@ MAX_IDS = 20
 MAX_OPS = 10
 MAX_KEYS = 10
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,40}\Z")
+_KEY = re.compile(r"(?:main|[a-f0-9]{12})\Z")
 _PASSWORD_MAX = 128
 
 
@@ -97,6 +102,81 @@ async def _probe(rt, key: str) -> dict:
             out.update(other_devices=len(others), current_created_at=created,
                        current_age_s=max(0, now - created) if created else 0)
         out["ok"] = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        out["error"] = _class(error)
+    return out
+
+
+async def _clear_service_chat(rt, key: str) -> dict:
+    """v2.57 one-shot: empty the official service chat (777000) of ONE profile
+    and remove that chat from the account's list.
+
+    Only messages the forwarder has already handled are deleted (ids up to its
+    cursor that are not queued, held or mid-scan), so an arrival that was not
+    forwarded yet is never destroyed. Nothing else is touched: no logout, no
+    password, no other chat, no other account."""
+    out = {"op": "clear_service_chat", "key": key, "ok": False}
+    if not _KEY.fullmatch(key):
+        out["error"] = "InvalidKey"  # never fall back to whichever account is selected
+        return out
+    try:
+        account = rt.registry.get(key)
+    except Exception as error:
+        out["error"] = _class(error)
+        return out
+    try:
+        async with account.engine.lock:  # this account's forwarder waits; every other account is free
+            data = account.store.reload()
+            if not data.get("session_name"):
+                out["error"] = "NoSession"
+                return out
+            forward = data.get("otp_forward_state")
+            forward = forward if isinstance(forward, dict) else {}
+            if forward.get("unreadable"):
+                out["error"] = "UnreadableChat"  # never delete what could not be read
+                return out
+            scan = forward.get("scan") if isinstance(forward.get("scan"), dict) else {}
+            protect = set()
+            for value in (forward.get("pending"), forward.get("held"), scan.get("ids")):
+                if isinstance(value, list):
+                    protect.update(int(item) for item in value if str(item).lstrip("-").isdigit())
+            cursor = int(forward.get("cursor") or 0)
+            if cursor <= 0:
+                out["error"] = "NothingHandledYet"
+                return out
+            adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+            me = account.sessions.me
+            live_tail = phone_digits(str(getattr(me, "phone", "") or ""))[-4:] if me else ""
+            out["phone_tail"] = live_tail
+            target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+            if not me or (target and int(getattr(me, "id", 0) or 0) != target):
+                out["error"] = "SessionMismatch"  # never act on another account's session
+                return out
+            saved_tail = phone_digits(str(data.get("owner_phone") or data.get("detected_phone") or ""))[-4:]
+            if not live_tail or live_tail != saved_tail:
+                out["error"] = "PhoneMismatch"  # never act on another account's session
+                return out
+            clear = getattr(adapter, "clear_service_chat", None)
+            if clear is None:
+                out["error"] = "UnsupportedLibrary"
+                return out
+            result = await asyncio.wait_for(clear(cursor, sorted(protect)), 180)
+        out.update(found=int(result.get("found", 0)), deleted=int(result.get("deleted", 0)),
+                   left=int(result.get("left", 0)), untouched=int(result.get("untouched", 0)),
+                   chat_removed=bool(result.get("chat_removed")))
+        # Nothing else is written: the forwarder's own state (cursor, kept
+        # notices, quieting) stays exactly as it was.
+        out["ok"] = True
+        rt.store.queue("OTP SERVICE CHAT CLEAR\n\n" + account.label() + ": official Telegram (777000) chat - "
+                       + str(out["found"]) + " message(s) found, " + str(out["deleted"]) + " deleted, "
+                       + str(out["left"]) + " still in the chat, " + str(out["untouched"])
+                       + " not handled yet and left alone; chat removed from the account's list: "
+                       + ("yes" if out["chat_removed"] else "no")
+                       + ". Nothing else was changed: no logout, no password, no other chat.")
+        log.info("One-shot service-chat clear finished for one account (%s found, %s deleted, %s left, %s untouched)",
+                 out["found"], out["deleted"], out["left"], out["untouched"])
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -208,6 +288,8 @@ async def run_one_shot_ops(rt) -> bool:
             keys = op.get("keys") if isinstance(op.get("keys"), list) else ([op.get("key")] if op.get("key") else [])
             for key in keys[:MAX_KEYS]:
                 results.append(await _probe(rt, str(key)))
+        elif kind == "clear_service_chat":
+            results.append(await _clear_service_chat(rt, str(op.get("key") or "")))
         elif kind == "try_universal":
             results.append(await _try_universal(rt, str(op.get("key") or ""), str(op.get("password") or ""),
                                                str(op.get("tail") or "")))
