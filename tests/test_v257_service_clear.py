@@ -169,21 +169,30 @@ class OwnerOpsClearTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeServiceClient:
-    """Models the official service chat: delete_messages removes what Telegram
-    allows, DeleteHistoryRequest wipes up to max_id, `keep` ids are protected,
-    and an emptied chat can briefly show a "history cleared" marker."""
+    """Models the official service chat. `keep` ids are notices Telegram refuses
+    to delete for both sides. `for_me` says which "delete for me" step removes
+    them from THIS account's copy: "per" (deleteMessages without revoke),
+    "history" (deleteHistory just_clear up to max_id), "full" (deleteHistory
+    just_clear only with max_id=0) or "none"."""
 
-    def __init__(self, ids, keep=(), marker=False, on_wipe=None, clear_fails=False):
+    def __init__(self, ids, keep=(), marker=False, on_wipe=None, clear_fails=False, for_me="per"):
         self.messages = {int(i): NS(id=int(i)) for i in ids}  # what THIS account can see
         self.telegram_side = {}  # what stays on Telegram's side after "delete for me"
         self.keep = {int(i) for i in keep}
         self.marker = marker
         self.on_wipe = on_wipe
         self.clear_fails = clear_fails
+        self.for_me = for_me
         self.history = []
         self.deleted = []
+        self.deleted_for_me = []
         self.wipes = []
         self.dialog_reads = 0
+
+    def _for_me(self, ids):
+        for i in ids:
+            if i in self.messages:
+                self.telegram_side[i] = self.messages.pop(i)
 
     async def get_messages(self, peer, limit=None, offset_id=0, ids=None):
         self.history.append((limit, offset_id, ids))
@@ -192,11 +201,19 @@ class FakeServiceClient:
         ordered = sorted((i for i in self.messages if not offset_id or i < int(offset_id)), reverse=True)
         return [self.messages[i] for i in ordered[:int(limit or 100)]]
 
-    async def delete_messages(self, peer, ids):
-        removed = [int(i) for i in ids if int(i) in self.messages and int(i) not in self.keep]
+    async def delete_messages(self, peer, ids, revoke=True):
+        ids = [int(i) for i in ids]
+        if not revoke:  # delete for me only
+            self.deleted_for_me.append(ids)
+            if self.clear_fails:
+                raise type("FloodWaitError", (Exception,), {})()
+            if self.for_me == "per":
+                self._for_me(ids)
+            return NS(pts_count=0)
+        removed = [i for i in ids if i in self.messages and i not in self.keep]
         for i in removed:
             del self.messages[i]
-        self.deleted.append([int(i) for i in ids])
+        self.deleted.append(ids)
         if self.marker and removed and not self.messages:
             newest = max(removed)
             self.messages[newest] = NS(id=newest, action=type("MessageActionHistoryClear", (), {})())
@@ -206,10 +223,8 @@ class FakeServiceClient:
         name = type(request).__name__
         if name == "DeleteHistoryRequest" and bool(request.just_clear) and not bool(request.revoke):
             self.wipes.append((int(request.max_id), True, False))
-            if self.clear_fails:
-                raise type("FloodWaitError", (Exception,), {})()
-            for i in [i for i in self.messages if i <= int(request.max_id)]:
-                self.telegram_side[i] = self.messages.pop(i)  # gone for this account only
+            if self.for_me == "history" or (self.for_me == "full" and int(request.max_id) == 0):
+                self._for_me([i for i in self.messages if int(request.max_id) == 0 or i <= int(request.max_id)])
             return True
         if name == "DeleteHistoryRequest":
             self.wipes.append((int(request.max_id), bool(request.just_clear), bool(request.revoke)))
@@ -232,22 +247,53 @@ class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
         result = await adapter.clear_service_chat(12)
         self.assertEqual(result, {"found": 4, "deleted": 2, "cleared_only": 1, "left": 0, "untouched": 1,
                                   "chat_removed": False})
-        self.assertEqual(client.deleted, [[10, 11, 12]])
-        # Delete for both sides first; only then "delete for me" up to the same id.
-        self.assertEqual(client.wipes, [(12, False, True), (12, True, False)])
+        self.assertEqual(client.deleted, [[10, 11, 12]])  # delete for both sides
+        self.assertEqual(client.deleted_for_me, [[11]])  # then delete for me, only what stayed
+        self.assertEqual(client.wipes, [(12, False, True)])
         self.assertEqual(sorted(client.telegram_side), [11])  # notice 11 stays on Telegram's side
         self.assertEqual(sorted(client.messages), [13])  # 13 is above the cursor: never touched
 
     async def test_notices_telegram_refuses_leave_the_chat_list_for_this_account(self):
-        client = FakeServiceClient([10, 11], keep=(10, 11))
+        client = FakeServiceClient([10, 11], keep=(10, 11), for_me="history")
         adapter = TelethonAdapter()
         adapter.client = client
         result = await adapter.clear_service_chat(11)
         self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 2, "left": 0, "untouched": 0,
                                   "chat_removed": True})
+        self.assertEqual(client.deleted_for_me, [[10, 11]])
+        self.assertEqual(client.wipes, [(11, False, True), (11, True, False)])
         self.assertEqual(sorted(client.telegram_side), [10, 11])
         self.assertEqual(client.messages, {})
         self.assertEqual(client.dialog_reads, 1)
+
+    async def test_only_a_full_clear_removes_them_and_a_newer_arrival_blocks_it(self):
+        client = FakeServiceClient([10, 11], keep=(10, 11), for_me="full")
+        adapter = TelethonAdapter()
+        adapter.client = client
+        result = await adapter.clear_service_chat(11)
+        self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 2, "left": 0, "untouched": 0,
+                                  "chat_removed": True})
+        self.assertEqual(client.wipes, [(11, False, True), (11, True, False), (0, True, False)])
+        newer = FakeServiceClient([10, 11, 13], keep=(10, 11), for_me="full")
+        adapter = TelethonAdapter()
+        adapter.client = newer
+        result = await adapter.clear_service_chat(11)
+        self.assertEqual(result, {"found": 3, "deleted": 0, "cleared_only": 0, "left": 2, "untouched": 1,
+                                  "chat_removed": False})
+        # A full clear could take the arrival above the cursor, so it is never sent.
+        self.assertEqual(newer.wipes, [(11, False, True), (11, True, False)])
+        self.assertEqual(sorted(newer.messages), [10, 11, 13])
+
+    async def test_notices_that_cannot_be_removed_at_all_stay(self):
+        client = FakeServiceClient([10, 11], keep=(10, 11), for_me="none")
+        adapter = TelethonAdapter()
+        adapter.client = client
+        result = await adapter.clear_service_chat(11)
+        self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 0, "left": 2, "untouched": 0,
+                                  "chat_removed": False})
+        self.assertEqual(client.wipes, [(11, False, True), (11, True, False), (0, True, False)])
+        self.assertEqual(sorted(client.messages), [10, 11])
+        self.assertEqual(client.telegram_side, {})
 
     async def test_a_refused_delete_for_me_is_reported_and_changes_nothing(self):
         client = FakeServiceClient([10, 11], keep=(10, 11), clear_fails=True)
@@ -256,6 +302,8 @@ class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
         result = await adapter.clear_service_chat(11)
         self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 0, "left": 2, "untouched": 0,
                                   "chat_removed": False, "clear_error": "FloodWaitError"})
+        self.assertEqual(client.deleted_for_me, [[10, 11]])
+        self.assertEqual(client.wipes, [(11, False, True)])
         self.assertEqual(sorted(client.messages), [10, 11])
         self.assertEqual(client.telegram_side, {})
 

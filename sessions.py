@@ -786,20 +786,33 @@ class TelethonAdapter:
         out["left"] = len(still)
         if still:
             # Telegram does not let a user delete its official security notices:
-            # deleteMessages and a revoke wipe both leave them. The standard
-            # "delete for me" of a private chat removes them from THIS account's
-            # copy and chat list; nothing is deleted on Telegram's side and
-            # anything newer than `top` stays.
+            # deleteMessages and a revoke wipe both leave them. "Delete for me"
+            # removes a message from THIS account's copy only; Telegram's side
+            # keeps it and anything newer than `top` stays.
+            before = len(still)
             try:
-                await call_once(self, self.client, functions.messages.DeleteHistoryRequest(
-                    peer=peer, max_id=top, just_clear=True, revoke=False))
+                await call_once(self, self.client.delete_messages, peer, still, revoke=False)
+                after = await self._ids_still_present(peer, ids)
+                if after:
+                    await call_once(self, self.client, functions.messages.DeleteHistoryRequest(
+                        peer=peer, max_id=top, just_clear=True, revoke=False))
+                    after = await self._ids_still_present(peer, ids)
+                if after:
+                    newest = await call_once(self, self.client.get_messages, peer, limit=1)
+                    newest = [int(m.id) for m in (newest or [])
+                              if m is not None and int(getattr(m, "id", 0) or 0) > 0]
+                    if newest and newest[0] <= top:
+                        # Nothing newer than the handled messages is in the chat, so a
+                        # full clear for this account cannot take an unhandled arrival.
+                        await call_once(self, self.client, functions.messages.DeleteHistoryRequest(
+                            peer=peer, max_id=0, just_clear=True, revoke=False))
+                        after = await self._ids_still_present(peer, ids)
             except Exception as error:
                 out["clear_error"] = type(error).__name__[:80]
-            else:
-                after = await self._ids_still_present(peer, ids)
-                out["cleared_only"] = len(still) - len(after)
-                still = after
-                out["left"] = len(still)
+                after = still
+            out["cleared_only"] = before - len(after)
+            still = after
+            out["left"] = len(still)
         newest = await call_once(self, self.client.get_messages, peer, limit=1)
         newest = [m for m in (newest or []) if m is not None and int(getattr(m, "id", 0) or 0) > 0]
         gone = await self._dialog_gone(peer)
