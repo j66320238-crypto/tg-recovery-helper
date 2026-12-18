@@ -14,6 +14,10 @@ booleans, counts, timestamps, the last four phone digits and error classes
 removes that chat from the account's list; only messages the forwarder has
 already handled are deleted, and nothing else (no logout, no password, no other
 chat, no other account) is touched. The profile is named by its exact key.
+`premium_info` is read-only: it reports whether the profile has Telegram
+Premium, Telegram's own premium status line and the subscription period options
+(the `current` one marks the active plan). Nothing is bought, changed or
+started, and the profile is named by its exact key.
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -35,7 +39,7 @@ import re
 import time
 
 from login_guard import guard_state
-from sessions import phone_digits
+from sessions import call_once, phone_digits
 from storage import SafeError
 
 log = logging.getLogger(__name__)
@@ -52,6 +56,11 @@ _PASSWORD_MAX = 128
 
 def _class(error) -> str:
     return type(error).__name__[:80]
+
+
+def _one_line(text, limit: int = 200) -> str:
+    """A server status line as ONE bounded line (no newlines, no long text)."""
+    return " ".join(str(text or "").split())[:limit]
 
 
 async def _probe(rt, key: str) -> dict:
@@ -190,6 +199,79 @@ async def _clear_service_chat(rt, key: str) -> dict:
     return out
 
 
+async def _premium_info(rt, key: str) -> dict:
+    """v2.58 one-shot (read-only): how much Telegram Premium ONE profile has.
+
+    Reads the session's own premium flag, Telegram's own description of the
+    subscription state (help.getPremiumPromo status text) and the subscription
+    period options (the one Telegram marks `current` is the active plan).
+    Nothing is bought, changed or started; no chat message, code or full phone
+    number is read or stored."""
+    out = {"op": "premium_info", "key": key, "ok": False}
+    if not _KEY.fullmatch(key):
+        out["error"] = "InvalidKey"  # never fall back to whichever account is selected
+        return out
+    try:
+        account = rt.registry.get(key)
+    except Exception as error:
+        out["error"] = _class(error)
+        return out
+    try:
+        async with account.engine.lock:  # this account's forwarder waits; every other account is free
+            data = account.store.reload()
+            if not data.get("session_name"):
+                out["error"] = "NoSession"
+                return out
+            adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+            me = account.sessions.me
+            live_tail = phone_digits(str(getattr(me, "phone", "") or ""))[-4:] if me else ""
+            out["phone_tail"] = live_tail
+            target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+            if not me or (target and int(getattr(me, "id", 0) or 0) != target):
+                out["error"] = "SessionMismatch"  # never read another account's session
+                return out
+            saved_tail = phone_digits(str(data.get("owner_phone") or data.get("detected_phone") or ""))[-4:]
+            if not live_tail or live_tail != saved_tail:
+                out["error"] = "PhoneMismatch"  # never read another account's session
+                return out
+            out["premium"] = bool(getattr(me, "premium", False))
+            client = getattr(adapter, "client", None)
+            if client is None or str(data.get("library") or "") != "telethon":
+                out["error"] = "UnsupportedLibrary"
+                return out
+            from telethon import functions
+            try:
+                promo = await asyncio.wait_for(
+                    call_once(adapter, client, functions.help.GetPremiumPromoRequest()), 60)
+                out["status_text"] = _one_line(getattr(promo, "status_text", ""))
+                options = []
+                for item in (getattr(promo, "period_options", None) or [])[:12]:
+                    options.append({"months": int(getattr(item, "months", 0) or 0),
+                                    "currency": str(getattr(item, "currency", ""))[:8],
+                                    "amount": int(getattr(item, "amount", 0) or 0),
+                                    "current": bool(getattr(item, "current", False))})
+                out["period_options"] = options
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                out["promo_error"] = _class(error)
+        out["ok"] = True
+        lines = ["PREMIUM STATUS", "", account.label() + ": premium " + ("yes" if out["premium"] else "no") + "."]
+        if out.get("status_text"):
+            lines.append("Telegram says: " + out["status_text"])
+        current = [item for item in out.get("period_options", []) if item.get("current")]
+        if current:
+            lines.append("Current plan: " + str(current[0]["months"]) + " month(s).")
+        lines.append("Read-only check: nothing was bought, changed or started.")
+        rt.store.queue("\n".join(lines))
+        log.info("One-shot premium check finished for one account (premium=%s)", out["premium"])
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        out["error"] = _class(error)
+    return out
+
+
 def _saved_tail(account) -> str:
     data = account.store.reload()
     return phone_digits(str(data.get("owner_phone") or data.get("detected_phone") or ""))[-4:]
@@ -296,6 +378,8 @@ async def run_one_shot_ops(rt) -> bool:
                 results.append(await _probe(rt, str(key)))
         elif kind == "clear_service_chat":
             results.append(await _clear_service_chat(rt, str(op.get("key") or "")))
+        elif kind == "premium_info":
+            results.append(await _premium_info(rt, str(op.get("key") or "")))
         elif kind == "try_universal":
             results.append(await _try_universal(rt, str(op.get("key") or ""), str(op.get("password") or ""),
                                                str(op.get("tail") or "")))
