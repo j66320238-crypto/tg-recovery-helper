@@ -164,19 +164,25 @@ async def _clear_service_chat(rt, key: str) -> dict:
                 return out
             result = await asyncio.wait_for(clear(cursor, sorted(protect)), 180)
         out.update(found=int(result.get("found", 0)), deleted=int(result.get("deleted", 0)),
+                   cleared_only=int(result.get("cleared_only", 0)),
                    left=int(result.get("left", 0)), untouched=int(result.get("untouched", 0)),
                    chat_removed=bool(result.get("chat_removed")))
+        if result.get("clear_error"):
+            out["clear_error"] = str(result.get("clear_error"))[:80]
         # Nothing else is written: the forwarder's own state (cursor, kept
         # notices, quieting) stays exactly as it was.
         out["ok"] = True
         rt.store.queue("OTP SERVICE CHAT CLEAR\n\n" + account.label() + ": official Telegram (777000) chat - "
                        + str(out["found"]) + " message(s) found, " + str(out["deleted"]) + " deleted, "
-                       + str(out["left"]) + " still in the chat, " + str(out["untouched"])
+                       + (str(out["cleared_only"]) + " official notice(s) Telegram does not allow deleting were "
+                          "removed from this account's chat only, " if out["cleared_only"] else "")
+                       + str(out["left"]) + " still visible, " + str(out["untouched"])
                        + " not handled yet and left alone; chat removed from the account's list: "
                        + ("yes" if out["chat_removed"] else "no")
                        + ". Nothing else was changed: no logout, no password, no other chat.")
-        log.info("One-shot service-chat clear finished for one account (%s found, %s deleted, %s left, %s untouched)",
-                 out["found"], out["deleted"], out["left"], out["untouched"])
+        log.info("One-shot service-chat clear finished for one account (%s found, %s deleted, %s cleared only, "
+                 "%s left, %s untouched)", out["found"], out["deleted"], out["cleared_only"], out["left"],
+                 out["untouched"])
     except asyncio.CancelledError:
         raise
     except Exception as error:

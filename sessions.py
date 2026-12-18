@@ -759,7 +759,8 @@ class TelethonAdapter:
             offset = min(int(m.id) for m in page)
             if len(page) < 200:
                 break
-        out = {"found": len(visible), "deleted": 0, "left": 0, "untouched": len(visible), "chat_removed": False}
+        out = {"found": len(visible), "deleted": 0, "cleared_only": 0, "left": 0,
+               "untouched": len(visible), "chat_removed": False}
         if not visible:
             out["chat_removed"] = True  # nothing in the chat at all: it is not in the list
             return out
@@ -783,11 +784,40 @@ class TelethonAdapter:
         still = await self._ids_still_present(peer, ids)
         out["deleted"] = len(ids) - len(still)
         out["left"] = len(still)
+        if still:
+            # Telegram does not let a user delete its official security notices:
+            # deleteMessages and a revoke wipe both leave them. The standard
+            # "delete for me" of a private chat removes them from THIS account's
+            # copy and chat list; nothing is deleted on Telegram's side and
+            # anything newer than `top` stays.
+            try:
+                await call_once(self, self.client, functions.messages.DeleteHistoryRequest(
+                    peer=peer, max_id=top, just_clear=True, revoke=False))
+            except Exception as error:
+                out["clear_error"] = type(error).__name__[:80]
+            else:
+                after = await self._ids_still_present(peer, ids)
+                out["cleared_only"] = len(still) - len(after)
+                still = after
+                out["left"] = len(still)
         newest = await call_once(self, self.client.get_messages, peer, limit=1)
         newest = [m for m in (newest or []) if m is not None and int(getattr(m, "id", 0) or 0) > 0]
+        gone = await self._dialog_gone(peer)
         # A message that arrived during the clear re-opens the chat.
-        out["chat_removed"] = not still and not newest
+        out["chat_removed"] = gone if gone is not None else (not still and not newest)
         return out
+
+    async def _dialog_gone(self, peer) -> bool | None:
+        """True/False when Telegram says whether `peer` still has a chat-list
+        row; None when that cannot be read."""
+        from telethon import functions
+        from telethon.tl.types import InputDialogPeer
+        try:
+            result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
+                peers=[InputDialogPeer(peer=peer)]))
+        except Exception:
+            return None
+        return not (getattr(result, "dialogs", None) or [])
 
     async def clear_spambot_chat(self) -> int:
         """Delete the ENTIRE @SpamBot conversation for THIS account."""

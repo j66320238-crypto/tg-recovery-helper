@@ -22,7 +22,8 @@ from storage import Store
 
 class ClearAdapter:
     def __init__(self, result=None, error=None):
-        self.result = result or {"found": 5, "deleted": 3, "left": 1, "untouched": 1, "chat_removed": False}
+        self.result = result or {"found": 5, "deleted": 2, "cleared_only": 2, "left": 0, "untouched": 1,
+                                 "chat_removed": True}
         self.error = error
         self.calls = []
 
@@ -75,8 +76,9 @@ class OwnerOpsClearTests(unittest.IsolatedAsyncioTestCase):
     async def test_handled_messages_are_cleared_and_the_result_is_exact(self):
         result = await self.run_op()
         self.assertTrue(result["ok"])
-        self.assertEqual((result["found"], result["deleted"], result["left"], result["untouched"]), (5, 3, 1, 1))
-        self.assertFalse(result["chat_removed"])
+        self.assertEqual((result["found"], result["deleted"], result["cleared_only"], result["left"],
+                          result["untouched"]), (5, 2, 2, 0, 1))
+        self.assertTrue(result["chat_removed"])
         self.assertEqual(result["phone_tail"], "7890")
         self.assertEqual(self.clear.calls, [(500, [])])
         # The forwarder's own state is not touched by the one-shot.
@@ -86,8 +88,9 @@ class OwnerOpsClearTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["otp_forward_state"]["kept"], [11, 12, 13])
         notice = self.controller.reload()["notices"][0]
         self.assertIn("OTP SERVICE CHAT CLEAR", notice)
-        self.assertIn("5 message(s) found, 3 deleted, 1 still in the chat, 1 not handled yet", notice)
-        self.assertIn("chat removed from the account's list: no", notice)
+        self.assertIn("5 message(s) found, 2 deleted, 2 official notice(s) Telegram does not allow deleting were "
+                      "removed from this account's chat only, 0 still visible, 1 not handled yet", notice)
+        self.assertIn("chat removed from the account's list: yes", notice)
         self.assertIn("no logout, no password, no other chat", notice)
         self.assertNotIn("911234567890", json.dumps(self.record()))
 
@@ -145,6 +148,15 @@ class OwnerOpsClearTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(self.a.store.reload()["service_chat_quieted"])
         self.assertEqual(self.controller.reload()["notices"], [])
+        # A refused "delete for me" is reported, the rest of the result stays.
+        self.a.sessions.ensure = AsyncMock(return_value=ClearAdapter(
+            result={"found": 2, "deleted": 0, "cleared_only": 0, "left": 2, "untouched": 0, "chat_removed": False,
+                    "clear_error": "FloodWaitError"}))
+        result = await self.run_op("c12b")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["clear_error"], "FloodWaitError")
+        self.assertEqual(result["left"], 2)
+        self.assertIn("2 still visible", self.controller.reload()["notices"][0])
 
     async def test_the_same_id_never_runs_twice_and_other_accounts_stay_untouched(self):
         other = self.rt.registry.create()
@@ -161,14 +173,17 @@ class FakeServiceClient:
     allows, DeleteHistoryRequest wipes up to max_id, `keep` ids are protected,
     and an emptied chat can briefly show a "history cleared" marker."""
 
-    def __init__(self, ids, keep=(), marker=False, on_wipe=None):
-        self.messages = {int(i): NS(id=int(i)) for i in ids}
+    def __init__(self, ids, keep=(), marker=False, on_wipe=None, clear_fails=False):
+        self.messages = {int(i): NS(id=int(i)) for i in ids}  # what THIS account can see
+        self.telegram_side = {}  # what stays on Telegram's side after "delete for me"
         self.keep = {int(i) for i in keep}
         self.marker = marker
         self.on_wipe = on_wipe
+        self.clear_fails = clear_fails
         self.history = []
         self.deleted = []
         self.wipes = []
+        self.dialog_reads = 0
 
     async def get_messages(self, peer, limit=None, offset_id=0, ids=None):
         self.history.append((limit, offset_id, ids))
@@ -188,32 +203,69 @@ class FakeServiceClient:
         return NS(pts_count=len(removed))
 
     async def __call__(self, request):
-        if type(request).__name__ == "DeleteHistoryRequest":
+        name = type(request).__name__
+        if name == "DeleteHistoryRequest" and bool(request.just_clear) and not bool(request.revoke):
+            self.wipes.append((int(request.max_id), True, False))
+            if self.clear_fails:
+                raise type("FloodWaitError", (Exception,), {})()
+            for i in [i for i in self.messages if i <= int(request.max_id)]:
+                self.telegram_side[i] = self.messages.pop(i)  # gone for this account only
+            return True
+        if name == "DeleteHistoryRequest":
             self.wipes.append((int(request.max_id), bool(request.just_clear), bool(request.revoke)))
             if self.on_wipe:
                 self.on_wipe(self)
             for i in [i for i in self.messages if i <= int(request.max_id) and i not in self.keep]:
                 del self.messages[i]
+            return True
+        if name == "GetPeerDialogsRequest":
+            self.dialog_reads += 1
+            return NS(dialogs=[NS()] if self.messages else [])
         return True
 
 
 class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
-    async def test_only_handled_ids_are_deleted_and_a_kept_notice_is_reported(self):
+    async def test_only_handled_ids_are_deleted_and_a_kept_notice_is_cleared_for_me(self):
         client = FakeServiceClient([10, 11, 12, 13], keep=(11,))
         adapter = TelethonAdapter()
         adapter.client = client
         result = await adapter.clear_service_chat(12)
-        self.assertEqual(result, {"found": 4, "deleted": 2, "left": 1, "untouched": 1, "chat_removed": False})
+        self.assertEqual(result, {"found": 4, "deleted": 2, "cleared_only": 1, "left": 0, "untouched": 1,
+                                  "chat_removed": False})
         self.assertEqual(client.deleted, [[10, 11, 12]])
-        self.assertEqual(client.wipes, [(12, False, True)])
-        self.assertEqual(sorted(client.messages), [11, 13])  # 13 is above the cursor, 11 Telegram keeps
+        # Delete for both sides first; only then "delete for me" up to the same id.
+        self.assertEqual(client.wipes, [(12, False, True), (12, True, False)])
+        self.assertEqual(sorted(client.telegram_side), [11])  # notice 11 stays on Telegram's side
+        self.assertEqual(sorted(client.messages), [13])  # 13 is above the cursor: never touched
+
+    async def test_notices_telegram_refuses_leave_the_chat_list_for_this_account(self):
+        client = FakeServiceClient([10, 11], keep=(10, 11))
+        adapter = TelethonAdapter()
+        adapter.client = client
+        result = await adapter.clear_service_chat(11)
+        self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 2, "left": 0, "untouched": 0,
+                                  "chat_removed": True})
+        self.assertEqual(sorted(client.telegram_side), [10, 11])
+        self.assertEqual(client.messages, {})
+        self.assertEqual(client.dialog_reads, 1)
+
+    async def test_a_refused_delete_for_me_is_reported_and_changes_nothing(self):
+        client = FakeServiceClient([10, 11], keep=(10, 11), clear_fails=True)
+        adapter = TelethonAdapter()
+        adapter.client = client
+        result = await adapter.clear_service_chat(11)
+        self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 0, "left": 2, "untouched": 0,
+                                  "chat_removed": False, "clear_error": "FloodWaitError"})
+        self.assertEqual(sorted(client.messages), [10, 11])
+        self.assertEqual(client.telegram_side, {})
 
     async def test_a_protected_arrival_keeps_the_chat_and_is_never_wiped(self):
         client = FakeServiceClient([10, 11, 12])
         adapter = TelethonAdapter()
         adapter.client = client
         result = await adapter.clear_service_chat(12, protect=[11])
-        self.assertEqual(result, {"found": 3, "deleted": 2, "left": 0, "untouched": 1, "chat_removed": False})
+        self.assertEqual(result, {"found": 3, "deleted": 2, "cleared_only": 0, "left": 0, "untouched": 1,
+                                  "chat_removed": False})
         self.assertEqual(client.deleted, [[10, 12]])
         self.assertEqual(client.wipes, [])
         self.assertEqual(sorted(client.messages), [11])
@@ -223,7 +275,8 @@ class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
         adapter = TelethonAdapter()
         adapter.client = client
         result = await adapter.clear_service_chat(9)
-        self.assertEqual(result, {"found": 2, "deleted": 0, "left": 0, "untouched": 2, "chat_removed": False})
+        self.assertEqual(result, {"found": 2, "deleted": 0, "cleared_only": 0, "left": 0, "untouched": 2,
+                                  "chat_removed": False})
         self.assertEqual(client.deleted, [])
         self.assertEqual(client.wipes, [])
         self.assertEqual(sorted(client.messages), [10, 11])
@@ -233,7 +286,9 @@ class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
         adapter = TelethonAdapter()
         adapter.client = client
         result = await adapter.clear_service_chat(250)
-        self.assertEqual(result, {"found": 250, "deleted": 250, "left": 0, "untouched": 0, "chat_removed": True})
+        self.assertEqual(result, {"found": 250, "deleted": 250, "cleared_only": 0, "left": 0, "untouched": 0,
+                                  "chat_removed": True})
+        self.assertEqual(client.wipes, [(250, False, True)])
         self.assertEqual(client.history[0], (200, 0, None))
         self.assertEqual(client.history[1], (200, 51, None))
         self.assertEqual(client.messages, {})
@@ -243,14 +298,16 @@ class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
         adapter = TelethonAdapter()
         adapter.client = empty
         result = await adapter.clear_service_chat(40)
-        self.assertEqual(result, {"found": 0, "deleted": 0, "left": 0, "untouched": 0, "chat_removed": True})
+        self.assertEqual(result, {"found": 0, "deleted": 0, "cleared_only": 0, "left": 0, "untouched": 0,
+                                  "chat_removed": True})
         self.assertEqual(empty.wipes, [])
         self.assertEqual(empty.deleted, [])
         marker = FakeServiceClient([10, 11, 12], marker=True)
         adapter = TelethonAdapter()
         adapter.client = marker
         result = await adapter.clear_service_chat(12)
-        self.assertEqual(result, {"found": 3, "deleted": 3, "left": 0, "untouched": 0, "chat_removed": True})
+        self.assertEqual(result, {"found": 3, "deleted": 3, "cleared_only": 0, "left": 0, "untouched": 0,
+                                  "chat_removed": True})
         self.assertEqual(marker.wipes, [(12, False, True)])
         self.assertEqual(marker.messages, {})
 
@@ -262,7 +319,8 @@ class AdapterClearTests(unittest.IsolatedAsyncioTestCase):
         adapter = TelethonAdapter()
         adapter.client = client
         result = await adapter.clear_service_chat(12)
-        self.assertEqual(result, {"found": 3, "deleted": 3, "left": 0, "untouched": 0, "chat_removed": False})
+        self.assertEqual(result, {"found": 3, "deleted": 3, "cleared_only": 0, "left": 0, "untouched": 0,
+                                  "chat_removed": False})
         self.assertEqual(sorted(client.messages), [99])
 
 
