@@ -23,8 +23,10 @@ the boost slots and where they are. `boost_chat` boosts ONE chat named by its
 link (t.me/+invite, t.me/joinchat/..., t.me/boost/name or @name) with every
 profile: join -> boost -> leave, never removing an account that was already a
 member; `move: true` also shifts slots that are still on another chat (the
-owner's word). Both run beside the workers and write their result into this
-id's record when they finish (`pending` turns false).
+owner's word), and `leave_keys: [exact profile keys]` allows exactly those
+accounts to leave the target even when they were already members. Both run
+beside the workers and write their result into this id's record when they
+finish (`pending` turns false).
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -323,7 +325,8 @@ def _finish_record(store, op_id: str, kind: str, rows: list) -> None:
     store.update(**{STATE_KEY: record})
 
 
-async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None) -> None:
+async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None,
+                     leave_keys=frozenset()) -> None:
     """v2.59 deferred job: survey (read-only) or boost ONE chat, account by account.
 
     It runs beside the workers, so no account's forwarding stops for the whole
@@ -339,9 +342,10 @@ async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None) ->
                 account = rt.registry.get(key)
                 label = str(account.store.reload().get("label") or key)
 
-                async def _one(account=account):
+                async def _one(account=account, key=key):
                     async with account.engine.lock:  # this account's forwarder waits; every other is free
-                        return await boost_account(account, target, move=True if survey else move, survey=survey)
+                        return await boost_account(account, target, move=True if survey else move, survey=survey,
+                                                   leave_members=key in leave_keys)
 
                 # The cap covers the wait for the forwarder plus the account's own run.
                 res = await asyncio.wait_for(_one(), 120 if survey else ACCOUNT_TIMEOUT + 60)
@@ -465,14 +469,17 @@ async def run_one_shot_ops(rt, app=None) -> bool:
         elif kind in ("boost_survey", "boost_chat"):
             from chat_boost import parse_target
             move = bool(op.get("move"))
+            raw_keys = op.get("leave_keys")
+            leave_keys = frozenset(str(item) for item in raw_keys
+                                   if isinstance(item, str) and _KEY.fullmatch(item)) if isinstance(raw_keys, list) else frozenset()
             try:
                 target = parse_target(str(op.get("link") or ""))
             except Exception:
                 results.append({"op": kind, "ok": False, "error": "InvalidTarget"})
                 continue
-            deferred.append((kind, target, move))
+            deferred.append((kind, target, move, leave_keys))
             results.append({"op": kind, "ok": True, "pending": True, "accounts": len(rt.registry.keys()),
-                            "move": move})
+                            "move": move, "leave_keys": len(leave_keys)})
         elif kind == "try_universal":
             results.append(await _try_universal(rt, str(op.get("key") or ""), str(op.get("password") or ""),
                                                str(op.get("tail") or "")))
@@ -485,8 +492,8 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             del record[old]
     store.update(**{STATE_KEY: record})
     # Deferred jobs start only now, so the pending record already exists when they finish.
-    for kind, target, move in deferred:
-        task = asyncio.create_task(_boost_job(rt, kind, target, move, op_id, app))
+    for kind, target, move, leave_keys in deferred:
+        task = asyncio.create_task(_boost_job(rt, kind, target, move, op_id, app, leave_keys))
         _TASKS.add(task)
         task.add_done_callback(_TASKS.discard)
     return True

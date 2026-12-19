@@ -2,6 +2,10 @@
 
 v2.59 adds the read-only survey (survey_account) and the private invite of a
 chat the account is not in yet.
+v2.60: the real reply to an invite join carries no `chats` list, so the chat
+is read back from the invite; an account that joined for this run always
+leaves again. With the owner's explicit word (`leave_members`) an account
+that was already a member may leave too.
 
 Safety rules (these are the owner's live recovery sessions):
   * Only FREE boost slots are used. With the owner's explicit `move` word,
@@ -150,6 +154,19 @@ def _chat_kind(chat) -> str:
     return name[:40]
 
 
+def _joined_chat(update):
+    """The chat from a join reply: `chat` (new result type) or `chats[0]` (Updates)."""
+    if update is None:
+        return None
+    chat = getattr(update, "chat", None)
+    if chat is not None:
+        return chat
+    for item in getattr(update, "chats", []) or []:
+        if not getattr(item, "deactivated", False):
+            return item
+    return None
+
+
 async def _leave(adapter, client, chat, me) -> str:
     from telethon import functions
     from telethon.errors import UserNotParticipantError
@@ -174,11 +191,15 @@ async def _leave(adapter, client, chat, me) -> str:
     return "no"
 
 
-async def boost_account(account, target, *, move: bool = False, survey: bool = False) -> BoostResult:
+async def boost_account(account, target, *, move: bool = False, survey: bool = False,
+                        leave_members: bool = False) -> BoostResult:
     """Join `target`, boost it with every usable slot, leave again.
 
     With `survey=True` nothing is joined, boosted, moved or left: the account's
-    slots and the kind of chat are only READ and returned (v2.59)."""
+    slots and the kind of chat are only READ and returned (v2.59).
+    With `leave_members=True` (the owner's explicit word, v2.60) an account that
+    was already a member of the target leaves it as well; by default such an
+    account always stays."""
     label = str(account.store.reload().get("label") or account.key)
     res = BoostResult(label)
     try:
@@ -191,8 +212,10 @@ async def boost_account(account, target, *, move: bool = False, survey: bool = F
         res.status = "unsupported"
         return res
     from telethon import functions
-    from telethon.errors import FloodWaitError, UserNotParticipantError
+    from telethon.errors import FloodWaitError, UserAlreadyParticipantError, UserNotParticipantError
     joined = False
+    chat = None
+    member = False
     try:
         me = await call_once(adapter, client.get_me)
         if not getattr(me, "premium", False):
@@ -291,14 +314,28 @@ async def boost_account(account, target, *, move: bool = False, survey: bool = F
             if kind == "username":
                 await call_once(adapter, client, functions.channels.JoinChannelRequest(chat))
             else:
-                update = await call_once(adapter, client, functions.messages.ImportChatInviteRequest(value))
-                chats = [c for c in getattr(update, "chats", []) or [] if not getattr(c, "deactivated", False)]
-                if not chats:
-                    res.status, res.detail = "error", "join-returned-no-chat"
+                try:
+                    update = await call_once(adapter, client, functions.messages.ImportChatInviteRequest(value))
+                except UserAlreadyParticipantError:
+                    update = None  # the first answer was lost; the account is in
+                chat = _joined_chat(update)
+                if chat is None:
+                    # v2.60: the real reply usually carries no chat (UpdatesTooLong /
+                    # ChatInviteJoinResult). The account joined, so read it back.
+                    again = await call_once(adapter, client, functions.messages.CheckChatInviteRequest(value))
+                    chat = getattr(again, "chat", None)
+                if chat is None:
+                    res.status = "error"
+                    res.detail = "join-unresolved:" + type(update).__name__[:40]
                     return res
-                chat = chats[0]
                 chat_id = _int(getattr(chat, "id", None))
             joined = True
+            res.joined = True
+            res.chat_type = _chat_kind(chat)
+            res.boostable = res.chat_type in ("channel", "supergroup")
+            if not res.boostable:
+                res.status = "not-boostable"  # joined by mistake: the finally block leaves again
+                return res
         res.joined = joined
         peer = await call_once(adapter, client.get_input_entity, chat)
         # 4) Boost, then verify from the account's own slot list.
@@ -331,7 +368,7 @@ async def boost_account(account, target, *, move: bool = False, survey: bool = F
     except Exception as error:
         res.status, res.detail = "error", type(error).__name__
     finally:
-        if joined:
+        if not survey and chat is not None and (joined or (leave_members and member)):
             res.left = await _leave(adapter, client, chat, me)
         elif res.joined is False and res.premium and res.status in ("applied", "nothing-applied"):
             res.left = "stayed"
