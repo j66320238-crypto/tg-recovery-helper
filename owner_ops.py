@@ -27,6 +27,10 @@ owner's word), and `leave_keys: [exact profile keys]` allows exactly those
 accounts to leave the target even when they were already members. Both run
 beside the workers and write their result into this id's record when they
 finish (`pending` turns false).
+`premium_all` is read-only and covers EVERY profile: the premium flag,
+Telegram's own status line, the current plan and the expiry date of the
+account's boost slots. It runs beside the workers and writes one row per
+profile into this id's record when it finishes (`pending` turns false).
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -41,6 +45,7 @@ never written to state, logs or notices.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import os
@@ -209,12 +214,34 @@ async def _clear_service_chat(rt, key: str) -> dict:
     return out
 
 
-async def _premium_info(rt, key: str) -> dict:
+def _unix(value) -> int:
+    """Unix time from a datetime (Telethon) or an int; 0 when absent."""
+    if isinstance(value, datetime.datetime):
+        try:
+            return int(value.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _day(stamp: int) -> str:
+    try:
+        return datetime.datetime.fromtimestamp(int(stamp), datetime.timezone.utc).strftime("%d %b %Y")
+    except (OverflowError, OSError, ValueError):
+        return "?"
+
+
+async def _premium_info(rt, key: str, *, notice: bool = True, boosts: bool = False) -> dict:
     """v2.58 one-shot (read-only): how much Telegram Premium ONE profile has.
 
     Reads the session's own premium flag, Telegram's own description of the
     subscription state (help.getPremiumPromo status text) and the subscription
     period options (the one Telegram marks `current` is the active plan).
+    With `boosts=True` (v2.61) the account's own boost slots are read too and
+    their expiry dates are returned; nothing is joined, boosted or moved.
     Nothing is bought, changed or started; no chat message, code or full phone
     number is read or stored."""
     out = {"op": "premium_info", "key": key, "ok": False}
@@ -223,6 +250,7 @@ async def _premium_info(rt, key: str) -> dict:
         return out
     try:
         account = rt.registry.get(key)
+        out["label"] = str(account.store.reload().get("label") or key)  # the saved name only, never the id
     except Exception as error:
         out["error"] = _class(error)
         return out
@@ -265,15 +293,27 @@ async def _premium_info(rt, key: str) -> dict:
                 raise
             except Exception as error:
                 out["promo_error"] = _class(error)
+            if boosts and out["premium"]:
+                try:
+                    mine = await asyncio.wait_for(
+                        call_once(adapter, client, functions.premium.GetMyBoostsRequest()), 60)
+                    slots = list(getattr(mine, "my_boosts", None) or [])
+                    out["slots"] = len(slots)
+                    out["boost_expires"] = sorted({_unix(getattr(item, "expires", None)) for item in slots} - {0})[:8]
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    out["boosts_error"] = _class(error)
         out["ok"] = True
-        lines = ["PREMIUM STATUS", "", account.label() + ": premium " + ("yes" if out["premium"] else "no") + "."]
-        if out.get("status_text"):
-            lines.append("Telegram says: " + out["status_text"])
-        current = [item for item in out.get("period_options", []) if item.get("current")]
-        if current:
-            lines.append("Current plan: " + str(current[0]["months"]) + " month(s).")
-        lines.append("Read-only check: nothing was bought, changed or started.")
-        rt.store.queue("\n".join(lines))
+        if notice:
+            lines = ["PREMIUM STATUS", "", account.label() + ": premium " + ("yes" if out["premium"] else "no") + "."]
+            if out.get("status_text"):
+                lines.append("Telegram says: " + out["status_text"])
+            current = [item for item in out.get("period_options", []) if item.get("current")]
+            if current:
+                lines.append("Current plan: " + str(current[0]["months"]) + " month(s).")
+            lines.append("Read-only check: nothing was bought, changed or started.")
+            rt.store.queue("\n".join(lines))
         log.info("One-shot premium check finished for one account (premium=%s)", out["premium"])
     except asyncio.CancelledError:
         raise
@@ -375,6 +415,71 @@ async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None,
         log.warning("One-shot %s stopped (%s)", kind, type(error).__name__)
 
 
+def _premium_summary(rows: list) -> str:
+    """One bounded notice for every profile (no full phone number, no values)."""
+    lines = ["PREMIUM STATUS — every account", ""]
+    for row in rows:
+        who = str(row.get("label") or row.get("key") or "?")
+        if row.get("phone_tail"):
+            who += " (…" + str(row["phone_tail"]) + ")"
+        if not row.get("ok"):
+            lines.append(who + ": could not be read (" + str(row.get("error") or "error") + ").")
+            continue
+        if not row.get("premium"):
+            lines.append(who + ": premium no.")
+            continue
+        text = "premium yes"
+        current = [item for item in row.get("period_options", []) if item.get("current")]
+        if current:
+            text += "; current plan " + str(current[0]["months"]) + " month(s)"
+        if row.get("boost_expires"):
+            text += "; boosts expire " + _day(max(row["boost_expires"]))
+        lines.append(who + ": " + text + ".")
+        if row.get("status_text"):
+            lines.append("  Telegram says: " + str(row["status_text"])[:160])
+    lines.append("")
+    lines.append("Read-only check: nothing was bought, changed or started.")
+    return "\n".join(lines)
+
+
+async def _premium_all_job(rt, op_id: str, app=None) -> None:
+    """v2.61 deferred job (read-only): Telegram Premium of EVERY profile.
+
+    It runs beside the workers under each account's own lock, so the start of
+    the bot is not delayed and only the account being read waits."""
+    rows = []
+    try:
+        for key in list(rt.registry.keys()):
+            try:
+                row = await asyncio.wait_for(_premium_info(rt, key, notice=False, boosts=True), 240)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                row = {"op": "premium_info", "key": key, "ok": False, "error": _class(error)}
+            if not row.get("phone_tail"):
+                try:  # no live session answered: name the profile by its own saved number
+                    row["phone_tail"] = _saved_tail(rt.registry.get(key))
+                except Exception:
+                    pass
+            rows.append(row)
+            await asyncio.sleep(2)
+        try:
+            _finish_record(rt.store, op_id, "premium_all", rows)
+        except Exception as error:
+            log.warning("One-shot premium_all result could not be recorded (%s)", type(error).__name__)
+        rt.store.queue(_premium_summary(rows))
+        log.info("One-shot premium_all finished for %s account(s)", len(rows))
+        if app is not None:
+            try:
+                await rt.flush(app)
+            except Exception as error:
+                log.warning("Premium summary could not be delivered (%s)", type(error).__name__)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        log.warning("One-shot premium_all stopped (%s)", type(error).__name__)
+
+
 async def _try_universal(rt, key: str, password: str, tail: str = "") -> dict:
     out = {"op": "try_universal", "key": key, "ok": False, "saved": False}
     if (not password or "\n" in password or "\r" in password or "\x00" in password
@@ -466,6 +571,9 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _clear_service_chat(rt, str(op.get("key") or "")))
         elif kind == "premium_info":
             results.append(await _premium_info(rt, str(op.get("key") or "")))
+        elif kind == "premium_all":
+            deferred.append(("premium_all", None, False, frozenset()))
+            results.append({"op": kind, "ok": True, "pending": True, "accounts": len(rt.registry.keys())})
         elif kind in ("boost_survey", "boost_chat"):
             from chat_boost import parse_target
             move = bool(op.get("move"))
@@ -493,7 +601,11 @@ async def run_one_shot_ops(rt, app=None) -> bool:
     store.update(**{STATE_KEY: record})
     # Deferred jobs start only now, so the pending record already exists when they finish.
     for kind, target, move, leave_keys in deferred:
-        task = asyncio.create_task(_boost_job(rt, kind, target, move, op_id, app, leave_keys))
+        if kind == "premium_all":
+            job = _premium_all_job(rt, op_id, app)
+        else:
+            job = _boost_job(rt, kind, target, move, op_id, app, leave_keys)
+        task = asyncio.create_task(job)
         _TASKS.add(task)
         task.add_done_callback(_TASKS.discard)
     return True
