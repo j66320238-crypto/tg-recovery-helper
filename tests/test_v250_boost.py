@@ -25,6 +25,14 @@ class ChatInviteRequest:
     """Only the class NAME matters: boost_account skips such chats."""
 
 
+class Channel:
+    """Named like Telethon's channel/supergroup constructor (boostable)."""
+
+    def __init__(self, id, title="Redacted", access_hash=1):
+        self.id, self.title, self.access_hash = id, title, access_hash
+        self.broadcast, self.megagroup = False, True
+
+
 def days(offset):
     return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=offset)
 
@@ -59,7 +67,7 @@ class FakeClient:
 
     async def get_entity(self, value):
         self.calls.append("get_entity")
-        return NS(id=self.target_id, title="Redacted", access_hash=1)
+        return Channel(self.target_id)
 
     async def get_input_entity(self, entity):
         self.calls.append("get_input_entity")
@@ -77,10 +85,10 @@ class FakeClient:
             self.member = True
             return NS()
         if name == "CheckChatInviteRequest":
-            return self.invite or NS(chat=NS(id=self.target_id, title="Redacted"))
+            return self.invite or NS(chat=Channel(self.target_id))
         if name == "ImportChatInviteRequest":
             self.member = True
-            return NS(chats=[NS(id=self.target_id, title="Redacted")])
+            return NS(chats=[Channel(self.target_id)])
         if name == "GetMyBoostsRequest":
             return NS(my_boosts=list(self.slots), chats=list(self.chats))
         if name == "GetBoostsStatusRequest":
@@ -112,6 +120,10 @@ def account(client=None, *, library="telethon", ensure_error=None, label="Accoun
         return adapter
 
     return NS(key="k", store=NS(reload=lambda: {"label": label}), sessions=NS(ensure=ensure))
+
+
+async def _await(value):
+    return value
 
 
 class ParseTargetTests(unittest.TestCase):
@@ -257,6 +269,22 @@ class BoostAccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.left), ("applied", "yes"))
         self.assertIn("ImportChatInviteRequest", client.calls)
         self.assertNotIn("JoinChannelRequest", client.calls)
+
+    async def test_a_basic_group_is_never_joined(self):
+        class Chat:
+            def __init__(self, id):
+                self.id, self.title = id, "Small GC"
+
+        client = FakeClient(slots=[slot(1)], invite=NS(title="Small GC", channel=False, broadcast=False))
+        result = await boost_account(account(client), INVITE)
+        self.assertEqual((result.status, result.chat_type, result.boostable), ("not-boostable", "basic group", False))
+        self.assertNotIn("ImportChatInviteRequest", client.calls)
+        client = FakeClient(slots=[slot(1)])
+        client.get_entity = lambda value: _await(Chat(555))
+        result = await boost_account(account(client), TARGET)
+        self.assertEqual((result.status, result.chat_type), ("not-boostable", "basic group"))
+        self.assertNotIn("JoinChannelRequest", client.calls)
+        self.assertIn("a basic group cannot be boosted", format_report(TARGET, [result], move=False))
 
     async def test_a_chat_that_needs_a_join_request_is_skipped(self):
         client = FakeClient(slots=[slot(1)], invite=ChatInviteRequest())

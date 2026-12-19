@@ -18,6 +18,13 @@ chat, no other account) is touched. The profile is named by its exact key.
 Premium, Telegram's own premium status line and the subscription period options
 (the `current` one marks the active plan). Nothing is bought, changed or
 started, and the profile is named by its exact key.
+`boost_survey` is read-only: for every profile it reports the Premium flag,
+the boost slots and where they are. `boost_chat` boosts ONE chat named by its
+link (t.me/+invite, t.me/joinchat/..., t.me/boost/name or @name) with every
+profile: join -> boost -> leave, never removing an account that was already a
+member; `move: true` also shifts slots that are still on another chat (the
+owner's word). Both run beside the workers and write their result into this
+id's record when they finish (`pending` turns false).
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -52,6 +59,7 @@ MAX_KEYS = 10
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,40}\Z")
 _KEY = re.compile(r"(?:main|[a-f0-9]{12})\Z")
 _PASSWORD_MAX = 128
+_TASKS: set = set()  # deferred one-shot jobs (kept referenced so they are never collected)
 
 
 def _class(error) -> str:
@@ -290,6 +298,79 @@ def _resolve_tail(rt, tail: str) -> str:
     return matches[0]
 
 
+async def drain() -> None:
+    """Wait for the deferred one-shot jobs (tests and orderly shutdown)."""
+    while _TASKS:
+        await asyncio.gather(*list(_TASKS), return_exceptions=True)
+
+
+def _finish_record(store, op_id: str, kind: str, rows: list) -> None:
+    """Replace this id's pending entry for `kind` with the finished job."""
+    record = store.reload().get(STATE_KEY)
+    record = dict(record) if isinstance(record, dict) else {}
+    entry = dict(record.get(op_id) or {})
+    results = [dict(item) if isinstance(item, dict) else item for item in entry.get("results") or []]
+    done = {"op": kind, "ok": True, "pending": False, "finished_at": int(time.time()), "accounts": rows}
+    for index, item in enumerate(results):
+        if isinstance(item, dict) and item.get("op") == kind and item.get("pending"):
+            results[index] = done
+            break
+    else:
+        results.append(done)
+    entry["results"] = results
+    entry["pending"] = any(isinstance(item, dict) and item.get("pending") for item in results)
+    record[op_id] = entry
+    store.update(**{STATE_KEY: record})
+
+
+async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None) -> None:
+    """v2.59 deferred job: survey (read-only) or boost ONE chat, account by account.
+
+    It runs beside the workers, so no account's forwarding stops for the whole
+    run; each account waits only while its own turn lasts."""
+    from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, BoostResult, boost_account, format_report,
+                            result_dict, survey_dict)
+    survey = kind == "boost_survey"
+    results, rows = [], []
+    try:
+        for key in list(rt.registry.keys()):
+            label = key
+            try:
+                account = rt.registry.get(key)
+                label = str(account.store.reload().get("label") or key)
+
+                async def _one(account=account):
+                    async with account.engine.lock:  # this account's forwarder waits; every other is free
+                        return await boost_account(account, target, move=True if survey else move, survey=survey)
+
+                # The cap covers the wait for the forwarder plus the account's own run.
+                res = await asyncio.wait_for(_one(), 120 if survey else ACCOUNT_TIMEOUT + 60)
+                results.append(res)
+                rows.append((survey_dict if survey else result_dict)(key, res))
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                results.append(BoostResult(label=label, status="error", detail=_class(error)))
+                rows.append({"key": key, "label": label, "status": "error", "detail": _class(error)})
+            await asyncio.sleep(2 if survey else PACING_SECONDS)
+        if not survey:
+            rt.store.queue(format_report(target, results, move=move))
+        try:
+            _finish_record(rt.store, op_id, kind, rows)
+        except Exception as error:
+            log.warning("One-shot %s result could not be recorded (%s)", kind, type(error).__name__)
+        log.info("One-shot %s finished for %s account(s)", kind, len(rows))
+        if not survey and app is not None:
+            try:
+                await rt.flush(app)
+            except Exception as error:
+                log.warning("Boost report could not be delivered (%s)", type(error).__name__)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        log.warning("One-shot %s stopped (%s)", kind, type(error).__name__)
+
+
 async def _try_universal(rt, key: str, password: str, tail: str = "") -> dict:
     out = {"op": "try_universal", "key": key, "ok": False, "saved": False}
     if (not password or "\n" in password or "\r" in password or "\x00" in password
@@ -341,7 +422,7 @@ async def _try_universal(rt, key: str, password: str, tail: str = "") -> dict:
     return out
 
 
-async def run_one_shot_ops(rt) -> bool:
+async def run_one_shot_ops(rt, app=None) -> bool:
     """Run the owner-authorised ops of one env value once, before any worker starts.
 
     True when something ran, so the caller can deliver the queued notices at once."""
@@ -368,6 +449,7 @@ async def run_one_shot_ops(rt) -> bool:
         log.info("One-shot owner ops already handled for this id; skipped")
         return False
     results = []
+    deferred = []
     for op in ops[:MAX_OPS]:
         if not isinstance(op, dict):
             continue
@@ -380,14 +462,31 @@ async def run_one_shot_ops(rt) -> bool:
             results.append(await _clear_service_chat(rt, str(op.get("key") or "")))
         elif kind == "premium_info":
             results.append(await _premium_info(rt, str(op.get("key") or "")))
+        elif kind in ("boost_survey", "boost_chat"):
+            from chat_boost import parse_target
+            move = bool(op.get("move"))
+            try:
+                target = parse_target(str(op.get("link") or ""))
+            except Exception:
+                results.append({"op": kind, "ok": False, "error": "InvalidTarget"})
+                continue
+            deferred.append((kind, target, move))
+            results.append({"op": kind, "ok": True, "pending": True, "accounts": len(rt.registry.keys()),
+                            "move": move})
         elif kind == "try_universal":
             results.append(await _try_universal(rt, str(op.get("key") or ""), str(op.get("password") or ""),
                                                str(op.get("tail") or "")))
         else:
             results.append({"op": kind[:20], "error": "UnknownOp"})
-    record[op_id] = {"at": int(time.time()), "results": results}
+    record[op_id] = {"at": int(time.time()), "results": results,
+                     "pending": any(isinstance(item, dict) and item.get("pending") for item in results)}
     if len(record) > MAX_IDS:
         for old in sorted(record, key=lambda item: int((record[item] or {}).get("at") or 0))[:len(record) - MAX_IDS]:
             del record[old]
     store.update(**{STATE_KEY: record})
+    # Deferred jobs start only now, so the pending record already exists when they finish.
+    for kind, target, move in deferred:
+        task = asyncio.create_task(_boost_job(rt, kind, target, move, op_id, app))
+        _TASKS.add(task)
+        task.add_done_callback(_TASKS.discard)
     return True

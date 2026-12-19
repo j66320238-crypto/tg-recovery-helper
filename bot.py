@@ -50,7 +50,7 @@ from add_id import AddIdService, AddIdStopped
 from device_reset import DeviceResetService, confirm_screen
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.58"
+VERSION = "2.59"
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
 
@@ -2562,10 +2562,11 @@ async def on_startup(app: Application):
         await run_one_shot_logouts(rt)
     except Exception as error:
         log.warning("One-shot bot-session logout could not run (%s)", type(error).__name__)
-    # v2.56: owner-authorised one-shot read-only probe / password check (OWNER_OPS_ONCE).
+    # v2.56: owner-authorised one-shot ops (OWNER_OPS_ONCE). v2.59 boost jobs do not
+    # block the start: they continue beside the workers, one account at a time.
     try:
         from owner_ops import run_one_shot_ops
-        if await run_one_shot_ops(rt):
+        if await run_one_shot_ops(rt, app):
             await rt.flush(app)
     except Exception as error:
         log.warning("One-shot owner ops could not run (%s)", type(error).__name__)

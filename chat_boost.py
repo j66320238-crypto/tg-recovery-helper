@@ -1,5 +1,8 @@
 """v2.50: owner-only Premium boost for ONE chat: join -> boost -> leave.
 
+v2.59 adds the read-only survey (survey_account) and the private invite of a
+chat the account is not in yet.
+
 Safety rules (these are the owner's live recovery sessions):
   * Only FREE boost slots are used. With the owner's explicit `move` word,
     slots that are still assigned to another chat are moved as well; Telegram's
@@ -96,6 +99,13 @@ class BoostResult:
     joined: bool = False
     left: str = ""      # yes | no | unknown | stayed | ""
     detail: str = ""
+    # v2.59: read-only survey facts (never used to change anything)
+    member: bool = False
+    chat_type: str = ""
+    boostable: bool = False
+    target_title: str = ""
+    members: int = 0
+    movable: int = 0
 
 
 def _int(value):
@@ -128,6 +138,18 @@ def _cooldown(boost) -> int:
     return _stamp(getattr(boost, "cooldown_until_date", None)) or _stamp(getattr(boost, "cooldown_until", None))
 
 
+def _chat_kind(chat) -> str:
+    """channel | supergroup | basic group | the class name when it is unknown.
+
+    Only channels and supergroups can be boosted; a basic group never can."""
+    name = type(chat).__name__
+    if name in ("Channel", "ChannelForbidden"):
+        return "channel" if getattr(chat, "broadcast", False) else "supergroup"
+    if name in ("Chat", "ChatForbidden"):
+        return "basic group"
+    return name[:40]
+
+
 async def _leave(adapter, client, chat, me) -> str:
     from telethon import functions
     from telethon.errors import UserNotParticipantError
@@ -152,8 +174,11 @@ async def _leave(adapter, client, chat, me) -> str:
     return "no"
 
 
-async def boost_account(account, target, *, move: bool = False) -> BoostResult:
-    """Join `target`, boost it with every usable slot, leave again."""
+async def boost_account(account, target, *, move: bool = False, survey: bool = False) -> BoostResult:
+    """Join `target`, boost it with every usable slot, leave again.
+
+    With `survey=True` nothing is joined, boosted, moved or left: the account's
+    slots and the kind of chat are only READ and returned (v2.59)."""
     label = str(account.store.reload().get("label") or account.key)
     res = BoostResult(label)
     try:
@@ -176,6 +201,7 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
         res.premium = True
         kind, value = target
         # 1) Resolve the chat and the membership WITHOUT joining.
+        invite = None
         if kind == "username":
             chat = await call_once(adapter, client.get_entity, value)
             try:
@@ -183,6 +209,10 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
                 member = True
             except UserNotParticipantError:
                 member = False
+            chat_id = _int(getattr(chat, "id", None))
+            if not chat_id:
+                res.status, res.detail = "error", "chat-not-resolved"
+                return res
         else:
             invite = await call_once(adapter, client, functions.messages.CheckChatInviteRequest(value))
             name = type(invite).__name__
@@ -191,10 +221,27 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
                 return res
             chat = getattr(invite, "chat", None)
             member = name == "ChatInviteAlready"
-        chat_id = _int(getattr(chat, "id", None)) if chat is not None else None
-        if not chat_id:
-            res.status, res.detail = "error", "chat-not-resolved"
-            return res
+            chat_id = _int(getattr(chat, "id", None)) if chat is not None else None
+            if chat is not None and not chat_id:
+                res.status, res.detail = "error", "chat-not-resolved"
+                return res
+        res.member = member
+        res.members = _int(getattr(chat if chat is not None else invite, "participants_count", None)) or 0
+        if chat is not None:
+            res.chat_type = _chat_kind(chat)
+            res.target_title = str(getattr(chat, "title", "") or "")[:80]
+        else:
+            # v2.59: a private invite to a chat this account is not in yet carries
+            # no chat object (only title / kind / member count). The chat itself
+            # is known after joining, so nothing here may depend on its id.
+            if getattr(invite, "broadcast", False):
+                res.chat_type = "channel"
+            elif getattr(invite, "channel", False):
+                res.chat_type = "supergroup"
+            else:
+                res.chat_type = "basic group"
+            res.target_title = str(getattr(invite, "title", "") or "")[:80]
+        res.boostable = res.chat_type in ("channel", "supergroup")
         # 2) Which slots may be used? Free ones always, used ones only with `move`.
         mine = await call_once(adapter, client, functions.premium.GetMyBoostsRequest())
         titles = {_int(getattr(c, "id", None)) or 0: str(getattr(c, "title", "") or "")
@@ -213,7 +260,7 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
                 res.slots_free += 1
                 free.append(slot)
                 continue
-            if _peer_id(peer) == chat_id:
+            if chat_id is not None and _peer_id(peer) == chat_id:
                 res.slots_on_target += 1
                 continue
             res.slots_elsewhere += 1
@@ -222,7 +269,15 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
             res.cooldown_until = max(res.cooldown_until, until)
             if move and until <= now:
                 movable.append(slot)
+        res.movable = len(movable)
         res.elsewhere = ", ".join(sorted(set(elsewhere)))[:120]
+        if survey:
+            res.status = "survey"
+            return res
+        if not res.boostable:
+            # v2.59: a basic group cannot take boosts, so the account never joins it.
+            res.status = "not-boostable"
+            return res
         if not free and not movable:
             if res.slots_elsewhere and res.cooldown_until > now:
                 res.status = "cooldown"
@@ -242,6 +297,7 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
                     res.status, res.detail = "error", "join-returned-no-chat"
                     return res
                 chat = chats[0]
+                chat_id = _int(getattr(chat, "id", None))
             joined = True
         res.joined = joined
         peer = await call_once(adapter, client.get_input_entity, chat)
@@ -279,8 +335,37 @@ async def boost_account(account, target, *, move: bool = False) -> BoostResult:
             res.left = await _leave(adapter, client, chat, me)
         elif res.joined is False and res.premium and res.status in ("applied", "nothing-applied"):
             res.left = "stayed"
-    log.info("Boost run finished for one account: %s (%s applied)", res.status, res.applied)
+    if survey:
+        log.info("Boost survey finished for one account: %s", res.status)
+    else:
+        log.info("Boost run finished for one account: %s (%s applied)", res.status, res.applied)
     return res
+
+
+async def survey_account(account, target) -> BoostResult:
+    """v2.59 read-only: this account's Premium slots and where they are.
+
+    Nothing is joined, boosted, moved or left; `movable` says how many slots
+    on other chats could be moved right now (Telegram's cooldown decides)."""
+    return await boost_account(account, target, move=True, survey=True)
+
+
+def survey_dict(key: str, res: BoostResult) -> dict:
+    """One account's survey as plain data (counts and chat names only)."""
+    return {"key": key, "label": res.label, "status": res.status, "premium": res.premium,
+            "slots_total": res.slots_total, "slots_free": res.slots_free,
+            "slots_on_target": res.slots_on_target, "slots_elsewhere": res.slots_elsewhere,
+            "movable_now": res.movable, "elsewhere": res.elsewhere, "cooldown_until": res.cooldown_until,
+            "member": res.member, "chat_type": res.chat_type, "boostable": res.boostable,
+            "target_title": res.target_title, "members": res.members, "detail": res.detail}
+
+
+def result_dict(key: str, res: BoostResult) -> dict:
+    """One account's boost run as plain data (counts and chat names only)."""
+    row = survey_dict(key, res)
+    row.update(applied=res.applied, boosts_before=res.boosts_before, boosts_after=res.boosts_after,
+               level_after=res.level_after, joined=res.joined, left=res.left)
+    return row
 
 
 def _when(stamp: int) -> str:
@@ -310,6 +395,8 @@ def _line(res: BoostResult) -> str:
         return f"{res.label}: no usable session ({res.detail})"
     if res.status == "join-request-required":
         return f"{res.label}: the chat needs a join request — skipped"
+    if res.status == "not-boostable":
+        return f"{res.label}: a {res.chat_type} cannot be boosted — skipped"
     if res.status == "error" and not res.premium:
         return f"{res.label}: error ({res.detail})"
     parts = [f"{res.slots_total} slot(s)"]
