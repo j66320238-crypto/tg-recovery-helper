@@ -267,6 +267,11 @@ class LoginEmailService:
         account = self.registry.get(key)
         async with account.engine.lock:
             state = self._prune(account)
+            if state["stage"] == "verify_uncertain" and any(x in _rpc_name(state["error"]) for x in ADDRESS_REFUSED):
+                # v2.64: Telegram refused the address at the confirmation step, so
+                # nothing is in flight and nothing changed; the step is closed.
+                state.update(stage="confirm_send", encrypted_email="", nonce="", expires_at=0, verify_retry_at=0, retry_at=0)
+                self._save(account, state)
             if state["stage"] in ("sending", "send_uncertain", "awaiting_code", "verifying", "verify_uncertain"):
                 return state  # Resume; never implicitly resend or replace a live request.
             self._mutable(account.store.reload())
@@ -392,6 +397,14 @@ class LoginEmailService:
                 flood = "flood" in name or "slowmode" in name
                 stage = "awaiting_code" if invalid or flood else "expired" if expired else "verify_uncertain"
                 self._failed(account, state, error, stage)
+                if any(x in name for x in ADDRESS_REFUSED):
+                    # v2.64: Telegram accepted the request but refuses this address for the
+                    # login email (EMAIL_NOT_ALLOWED ...). Nothing is in flight and nothing
+                    # changed; the step is closed so another address can be started.
+                    state.update(stage="confirm_send", encrypted_email="", nonce="", expires_at=0, verify_retry_at=0)
+                    self._save(account, state)
+                    raise SafeError("Telegram refused that email address at the confirmation step (" + _rpc_label(error) +
+                                    "). The login email was NOT changed; choose another address.") from None
                 if expired:
                     state.update(encrypted_email="", nonce="", expires_at=0); self._save(account, state)
                     raise SafeError("Telegram reports that this email verification expired. Check the current status before explicitly starting another request.") from None
@@ -432,15 +445,22 @@ class LoginEmailService:
         return tempmail.TempMailbox(record["provider"], address, secret, record["created_at"])
 
     async def _next_destination(self, account):
-        """After Telegram refused an address no email was sent, so the next
-        address may be tried at once; the hourly request counter is kept."""
+        """Telegram refused an address, so nothing is in flight and the next one
+        may be tried. Returns the seconds to wait first (0 when no email was
+        sent, the remaining send cooldown when one was), or None when this was
+        not a refused address. The hourly request counter is always kept."""
         async with account.engine.lock:
             state = change_state(account.store.reload())
-            if state["stage"] == "confirm_send" and any(x in _rpc_name(state["error"]) for x in ADDRESS_REFUSED):
-                state.update(last_request_at=0, retry_at=0)
-                self._save(account, state)
-                return True
-            return False
+            if state["stage"] != "confirm_send" or not any(x in _rpc_name(state["error"]) for x in ADDRESS_REFUSED):
+                return None
+            wait = 0
+            if state["code_length"] and state["last_request_at"]:
+                wait = max(0, state["last_request_at"] + SEND_COOLDOWN - int(self.clock()))
+            else:
+                state.update(last_request_at=0)
+            state.update(retry_at=0)
+            self._save(account, state)
+            return wait
 
     async def change_to_tempmail(self, key, mail, *, wait=tempmail.WAIT_SECONDS, interval=tempmail.POLL_SECONDS):
         """New disposable mailbox -> Telegram's emailed code -> confirmation ->
@@ -463,10 +483,11 @@ class LoginEmailService:
             try:
                 sent = await self.send(key, prepared["nonce"])
             except SafeError:
-                if not await self._next_destination(account):
+                wait = await self._next_destination(account)
+                if wait is None:
                     raise
                 refused.append(provider + " address refused by Telegram")
-                await asyncio.sleep(TEMP_PAUSE)
+                await asyncio.sleep(max(TEMP_PAUSE, wait))
                 continue
             try:
                 candidates = await mail.wait_code(box, length=sent["code_length"], timeout=wait, interval=interval)
@@ -485,10 +506,17 @@ class LoginEmailService:
                     raise
                 except SafeError as error:
                     problem = str(error)
-                    if "did not accept the emailed code" not in problem:
-                        raise
-                    await asyncio.sleep(TEMP_RETRY_PAUSE)
+                    if "did not accept the emailed code" in problem:
+                        await asyncio.sleep(TEMP_RETRY_PAUSE)
+                        continue  # another candidate of the same email may be the right one
+                    break
             code = ""
+            if done is None and "refused that email address at the confirmation step" in problem:
+                wait = await self._next_destination(account)  # Telegram sent the code but refuses this address
+                if wait is not None:
+                    refused.append(provider + " address refused by Telegram")
+                    await asyncio.sleep(max(TEMP_PAUSE, wait))
+                    continue
             if done is None:
                 raise SafeError(problem or "Telegram did not accept the emailed code.")
             try:
@@ -501,7 +529,8 @@ class LoginEmailService:
                     "before": done["before_pattern"], "changed_at": done["last_success_at"], "readback": done["readback"]}
         if not tried:
             raise SafeError("No temporary mailbox could be created (" + ", ".join(refused) + "). Nothing was sent to Telegram; the login email was NOT changed.")
-        raise SafeError("Telegram refused every temporary address that was tried (" + ", ".join(refused) + "). The login email was NOT changed.")
+        raise SafeError("Telegram refused every temporary address that was tried (" + ", ".join(refused) + "). The login email was NOT changed. "
+                        "Use Change LOGIN email to enter an address of your own.")
 
     async def cancel_local(self, key):
         account = self.registry.get(key)

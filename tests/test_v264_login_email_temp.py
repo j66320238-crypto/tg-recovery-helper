@@ -53,6 +53,7 @@ class StrictAdapter:
         self.info_error = None
         self.request_errors = {}
         self.reject_codes = set()
+        self.verify_errors = {}
         self.applied = None
         self.code_length = 6
         self.requested = []
@@ -77,6 +78,8 @@ class StrictAdapter:
         self.confirmed.append((code, email))
         if code in self.reject_codes:
             raise EmailCodeInvalidError()
+        if email in self.verify_errors:
+            raise self.verify_errors[email]
         local, domain = email.split("@")
         self.info_result = PasswordInfo(True, True, "", 0, self.applied if self.applied is not None else local[:1] + "***@" + domain,
                                         True, False)
@@ -328,10 +331,12 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.service = LoginEmailService(self.rt.registry, self.controller, clock=lambda: self.now[0])
         self.mail = FakeMail()
         self.saved_pause, self.saved_retry = login_email.TEMP_PAUSE, login_email.TEMP_RETRY_PAUSE
-        login_email.TEMP_PAUSE = login_email.TEMP_RETRY_PAUSE = 0
+        self.saved_cooldown = login_email.SEND_COOLDOWN
+        login_email.TEMP_PAUSE = login_email.TEMP_RETRY_PAUSE = login_email.SEND_COOLDOWN = 0
 
     async def asyncTearDown(self):
         login_email.TEMP_PAUSE, login_email.TEMP_RETRY_PAUSE = self.saved_pause, self.saved_retry
+        login_email.SEND_COOLDOWN = self.saved_cooldown
         await self.rt.registry.close()
         self.temp.cleanup()
 
@@ -401,6 +406,47 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.change_to_tempmail(self.a.key, self.mail)
         self.assertEqual(result["address"], "tmp1@example.com")
         self.assertNotIn(PRIVATE, self.raw())
+
+    async def test_address_refused_at_the_confirmation_step_moves_to_the_next_provider(self):
+        # Telegram accepted the request and emailed the code, then refused the address (EMAIL_NOT_ALLOWED).
+        self.api.verify_errors = {"tmp0@example.com": RpcError("EMAIL_NOT_ALLOWED")}
+        result = await self.service.change_to_tempmail(self.a.key, self.mail)
+        self.assertEqual((result["provider"], result["address"]), ("guerrilla", "tmp1@example.com"))
+        self.assertEqual(self.api.requested, ["tmp0@example.com", "tmp1@example.com"])
+        self.assertEqual(self.api.confirmed, [(CODE, "tmp0@example.com"), (CODE, "tmp1@example.com")])
+        self.assertEqual(self.state()["window_count"], 2)
+        self.assertEqual(tempbox_state(self.a.store.reload())["provider"], "guerrilla")
+        self.assertNotIn(PRIVATE, self.raw())
+
+    async def test_confirmation_refusal_closes_the_step_and_is_plain(self):
+        state = await self.service.prepare(self.a.key, "typed@example.com")
+        await self.service.send(self.a.key, state["nonce"])
+        self.api.verify_errors = {"typed@example.com": RpcError("EMAIL_NOT_ALLOWED")}
+        with self.assertRaisesRegex(SafeError, "refused that email address at the confirmation step"):
+            await self.service.verify(self.a.key, state["nonce"], CODE)
+        saved = self.state()
+        self.assertEqual((saved["stage"], saved["nonce"], saved["encrypted_email"]), ("confirm_send", "", ""))
+        self.assertEqual(saved["error"], "EMAIL_NOT_ALLOWED")
+        self.assertEqual(saved["window_count"], 1)  # the request was made; the counter stays
+        self.assertEqual(email_cache(self.a.store.reload())["login_pattern"], OLD_PATTERN)
+
+    async def test_saved_refusal_from_an_earlier_run_does_not_block_the_next_change(self):
+        state = await self.service.prepare(self.a.key, "typed@example.com")
+        await self.service.send(self.a.key, state["nonce"])
+        self.api.verify_errors = {"typed@example.com": RpcError("EMAIL_NOT_ALLOWED")}
+        with self.assertRaises(SafeError):
+            await self.service.verify(self.a.key, state["nonce"], CODE)
+        self.a.store.update(**{STATE_KEY: change_state({STATE_KEY: dict(self.state(), stage="verify_uncertain")})})  # an older build saved it as uncertain
+        result = await self.service.change_to_tempmail(self.a.key, self.mail)
+        self.assertEqual((result["provider"], result["address"]), ("mail.tm", "tmp0@example.com"))
+        self.assertEqual(self.api.requested[-1], "tmp0@example.com")
+
+    async def test_confirmation_refusal_on_every_provider_never_claims_a_change(self):
+        self.api.verify_errors = {"tmp0@example.com": RpcError("EMAIL_NOT_ALLOWED"), "tmp1@example.com": RpcError("EMAIL_INVALID")}
+        with self.assertRaisesRegex(SafeError, "NOT changed"):
+            await self.service.change_to_tempmail(self.a.key, self.mail)
+        self.assertEqual(self.state()["stage"], "confirm_send")
+        self.assertEqual(self.state()["window_count"], 2)
 
     async def test_every_address_refused_never_claims_a_change(self):
         self.api.request_errors = {"tmp0@example.com": EmailInvalidError(), "tmp1@example.com": RpcError("EMAIL_NOT_ALLOWED")}
