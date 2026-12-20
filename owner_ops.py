@@ -46,6 +46,11 @@ without a login email is refused by Telegram's own status and reported as
 unchanged, and a confirmation the status does not show is never called success.
 It runs beside the workers and writes one row per profile into this id's record
 when it finishes (`pending` turns false).
+`tempmail_probe` is read-only and touches no account and no Telegram: for every
+disposable-mailbox provider the bot knows it reports whether the service answers
+from this host and a short fixed detail (its current domains, or the service's
+own reason). It runs beside the workers and writes one row per provider into
+this id's record.
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -516,6 +521,21 @@ async def _login_email_temp_job(rt, op_id: str, keys, app=None) -> None:
         log.warning("One-shot login_email_temp stopped (%s)", type(error).__name__)
 
 
+async def _tempmail_probe_job(rt, op_id: str) -> None:
+    """v2.65 read-only: which disposable-mailbox providers answer from this host."""
+    try:
+        rows = await asyncio.wait_for(rt.tempmail.probe(), 240)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        rows = [{"provider": "all", "ok": False, "detail": _class(error)}]
+    try:
+        _finish_record(rt.store, op_id, "tempmail_probe", rows)
+    except Exception as error:
+        log.warning("One-shot tempmail_probe result could not be recorded (%s)", type(error).__name__)
+    log.info("One-shot tempmail_probe finished for %s provider(s)", len(rows))
+
+
 def _int0(value) -> int:
     try:
         return int(value or 0)
@@ -751,6 +771,7 @@ async def run_one_shot_ops(rt, app=None) -> bool:
     results = []
     deferred = []
     email_keys = []
+    probe = False
     for op in ops[:MAX_OPS]:
         if not isinstance(op, dict):
             continue
@@ -765,6 +786,9 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _premium_info(rt, str(op.get("key") or "")))
         elif kind == "reset_report":
             results.append(await _reset_report(rt))
+        elif kind == "tempmail_probe":
+            probe = True
+            results.append({"op": kind, "ok": True, "pending": True})
         elif kind == "login_email_temp":
             raw_keys = op.get("keys") if isinstance(op.get("keys"), list) else ([op.get("key")] if op.get("key") else [])
             keys = [str(item) for item in raw_keys[:MAX_KEYS] if isinstance(item, str) and _KEY.fullmatch(item)]
@@ -804,6 +828,10 @@ async def run_one_shot_ops(rt, app=None) -> bool:
     # Deferred jobs start only now, so the pending record already exists when they finish.
     if email_keys:
         task = asyncio.create_task(_login_email_temp_job(rt, op_id, email_keys, app))
+        _TASKS.add(task)
+        task.add_done_callback(_TASKS.discard)
+    if probe:
+        task = asyncio.create_task(_tempmail_probe_job(rt, op_id))
         _TASKS.add(task)
         task.add_done_callback(_TASKS.discard)
     for kind, target, move, leave_keys in deferred:

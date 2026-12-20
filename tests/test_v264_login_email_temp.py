@@ -159,11 +159,13 @@ class FormatTests(unittest.TestCase):
         empty = tempbox_state({})
         self.assertEqual((empty["provider"], empty["sealed"], empty["pattern"]), ("", "", ""))
 
-    def test_tempmail_touches_only_the_three_fixed_https_hosts(self):
+    def test_tempmail_touches_only_the_fixed_https_hosts(self):
         source = Path(tempmail.__file__).read_text()
         self.assertNotIn("http://", source)
         urls = {part.split('"')[0] for part in source.split('"https://')[1:]}
-        self.assertEqual(urls, {"api.mail.tm", "api.mail.gw", "api.guerrillamail.com/ajax.php"})
+        self.assertEqual(urls, {"api.best-tempmail.com/v1", "api.mail.tm", "api.mail.gw",
+                                "api.guerrillamail.com/ajax.php", "api.maildrop.cc/graphql", "emailbin.net"})
+        self.assertEqual(tempmail.PROVIDERS, ("emailbin", "best-tempmail", "maildrop", "mail.tm", "mail.gw", "guerrilla"))
         for forbidden in ("subprocess", "eval(", "exec(", "os.system", "telethon", "pyrogram", "Path(", "socket"):
             self.assertNotIn(forbidden, source)
         self.assertEqual(source.count("open("), source.count("urlopen("))  # the one network call
@@ -307,6 +309,134 @@ class TempMailTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await mail.wait_code(box, length=5, timeout=5, interval=0.5), ["97531"])
         newest = await mail.latest(box)
         self.assertEqual([item["code"] for item in newest], ["97531", "12345"])
+
+    async def test_best_tempmail_creation_listing_and_code(self):
+        calls = []
+
+        def handler(url, data=None, token="", form=False):
+            calls.append((url, data))
+            if url == tempmail.BEST + "/domains":
+                return {"domains": ["linsal.site", "alagen.site"]}
+            if url == tempmail.BEST + "/inboxes":
+                self.assertEqual(data, {"domain": "alagen.site"})
+                return {"success": True, "address": "Yaxapo9122@linsal.site", "lifetime_minutes": 120}
+            if url.endswith("/messages?limit=20"):
+                return {"success": True, "messages": [{"id": "m1", "from": "Telegram <no-reply@telegram.org>",
+                                                       "subject": "Telegram code: 246810", "date": "2026-12-20T18:01:00+00:00"}]}
+            if url.endswith("/messages/m1"):
+                return {"success": True, "message": {"id": "m1", "text": "Your Telegram code: 246810. Do not give this code to anyone.",
+                                                     "html": "<p>246810</p>", "subject": "Telegram code: 246810"}}
+            raise AssertionError(url)
+
+        mail = tempmail.TempMail(request=handler, clock=lambda: 1800000000)
+        box = await mail.create("best-tempmail")
+        self.assertEqual((box.provider, box.address, box.secret, box.created_at), ("best-tempmail", "yaxapo9122@linsal.site", "", 1800000000))
+        self.assertEqual(await mail.wait_code(box, length=6, timeout=5, interval=0.5), ["246810"])
+        self.assertEqual([call[0] for call in calls], [tempmail.BEST + "/domains", tempmail.BEST + "/inboxes",
+                                                        tempmail.BEST + "/inboxes/yaxapo9122@linsal.site/messages?limit=20",
+                                                        tempmail.BEST + "/inboxes/yaxapo9122@linsal.site/messages/m1"])
+        bad = tempmail.TempMail(request=lambda *a, **k: {"success": True, "address": "not an address"})
+        with self.assertRaises(SafeError):
+            await bad.create("best-tempmail")
+
+    async def test_maildrop_and_emailbin_public_inboxes(self):
+        seen = []
+
+        def handler(url, data=None, token="", form=False):
+            seen.append((url, data))
+            if url == tempmail.MAILDROP:
+                self.assertIn('inbox(mailbox: "abc123xyz789")', data["query"])
+                return {"data": {"inbox": [
+                    {"id": "a1", "date": "2026-12-20T18:01:00Z", "headerfrom": "Telegram <no-reply@telegram.org>",
+                     "subject": "Telegram code", "data": "Your Telegram code: 97531", "html": "<p>97531</p>"},
+                    {"id": "a2", "date": "2026-12-20T17:01:00Z", "headerfrom": "shop@other.example",
+                     "subject": "Order 12345", "data": "12345", "html": ""},
+                    {"id": "a3", "date": "2026-12-20T18:02:00Z", "headerfrom": "Telegram <no-reply@telegram.org>",
+                     "subject": "Telegram code", "html": "",
+                     "data": "Received: from x by y; Message-ID: <20261220180200.654321@y>\r\n"
+                             "Subject: Telegram code\r\n\r\nYour Telegram code: 864=\r\n209.\r\n"}]}}
+            if url == tempmail.EMAILBIN + "/r/abc123xyz789":
+                return [{"id": 1492, "date": "Sun, 06 Sep 2026 18:15:02 GMT", "recipient": "abc123xyz789@emailbin.net",
+                         "sender": "no-reply@telegram.org", "subject": "Telegram code: 135790",
+                         "body": {"text_plain": "Your Telegram code: 135790\n", "text_html": "<p>135790</p>"},
+                         "shortlink": "18bfbb2178"},
+                        {"id": 1493, "date": "Sun, 06 Sep 2026 18:16:02 GMT", "recipient": "abc123xyz789@emailbin.net",
+                         "sender": "no-reply@telegram.org", "subject": "Telegram code", "body": {}, "shortlink": "18bfbb2179"}]
+            if url == tempmail.EMAILBIN + "/s/18bfbb2179":
+                return {"id": 1493, "shortlink": "18bfbb2179", "sender": "no-reply@telegram.org", "subject": "Telegram code",
+                        "body": {"text_plain": "Your Telegram code: 112233\n", "text_html": ""}}
+            raise AssertionError(url)
+
+        mail = tempmail.TempMail(request=handler)
+        drop = tempmail.TempMailbox("maildrop", "abc123xyz789@maildrop.cc", "", 1)
+        binbox = tempmail.TempMailbox("emailbin", "abc123xyz789@emailbin.net", "", 1)
+        self.assertEqual([item["id"] for item in await mail.messages(drop)], ["a2", "a1", "a3"])  # oldest first
+        self.assertEqual(await mail.wait_code(drop, length=5, timeout=5, interval=0.5), ["97531"])
+        # A raw message whose code is split by a quoted-printable soft break, headers not mistaken for a code.
+        self.assertEqual(await mail.wait_code(drop, length=6, timeout=5, interval=0.5), ["864209"])
+        newest = await mail.latest(binbox)  # newest first; the second entry's body comes from the single-message route
+        self.assertEqual([(item["sender"], item["subject"], item["code"]) for item in newest],
+                         [("no-reply@telegram.org", "Telegram code", "112233"),
+                          ("no-reply@telegram.org", "Telegram code: 135790", "135790")])
+        self.assertTrue(all(item["at"] > 0 for item in newest))
+        made = await tempmail.TempMail(request=lambda *a, **k: []).create("emailbin")  # the empty inbox is read once
+        self.assertRegex(made.address, r"^[a-z0-9]{12}@emailbin\.net$")
+        self.assertEqual(made.secret, "")
+        blocked = tempmail.TempMail(request=lambda *a, **k: {"banned": True})
+        with self.assertRaisesRegex(SafeError, "blocked"):
+            await blocked.create("emailbin")
+        dropped = await tempmail.TempMail(request=lambda *a, **k: {"data": {"inbox": []}}).create("maildrop")
+        self.assertRegex(dropped.address, r"^[a-z0-9]{12}@maildrop\.cc$")
+        self.assertEqual(dropped.secret, "")
+        banned = tempmail.TempMail(request=lambda *a, **k: {"banned": True})
+        with self.assertRaisesRegex(SafeError, "blocked"):
+            await banned.messages(binbox)
+        for wrong in (tempmail.TempMailbox("maildrop", "Bad Name@maildrop.cc", "", 1),
+                      tempmail.TempMailbox("maildrop", "abc123xyz789@other.example", "", 1),
+                      tempmail.TempMailbox("emailbin", "x@y@emailbin.net", "", 1),
+                      tempmail.TempMailbox("emailbin", "abc123xyz789@maildrop.cc", "", 1)):
+            with self.assertRaises(SafeError):
+                await mail.messages(wrong)
+
+    async def test_probe_reports_every_provider_without_touching_telegram(self):
+        def handler(url, data=None, token="", form=False):
+            if url == tempmail.BEST + "/domains":
+                return {"domains": ["linsal.site", "alagen.site"]}
+            if url == "https://api.mail.tm/domains":
+                return [{"domain": "euploading.com", "isActive": True, "isPrivate": False}]
+            if url == "https://api.mail.gw/domains":
+                raise SafeError("the mailbox service could not be reached (URLError)")
+            if url == tempmail.MAILDROP:
+                return {"data": {"status": "operational"}}
+            if url.startswith(tempmail.EMAILBIN + "/r/"):
+                return []
+            if url == tempmail.GUERRILLA + "?f=get_email_address":
+                return {"email_addr": "abc123@sharklasers.com", "sid_token": "sid"}
+            raise AssertionError(url)
+
+        rows = await tempmail.TempMail(request=handler).probe()
+        self.assertEqual([row["provider"] for row in rows], list(tempmail.PROVIDERS))
+        self.assertEqual([row["ok"] for row in rows], [True, True, True, True, False, True])
+        self.assertEqual(rows[1]["detail"], "domains alagen.site, linsal.site")
+        self.assertEqual(rows[4]["detail"], "the mailbox service could not be reached (URLError)")
+        self.assertEqual(rows[5]["detail"], "domain sharklasers.com")
+        self.assertEqual(await tempmail.TempMail(request=handler, providers=("nope",)).probe(),
+                         [{"provider": "nope", "ok": False, "detail": "unknown mailbox provider"}])
+
+    async def test_rate_limited_poll_keeps_waiting(self):
+        state = {"n": 0}
+
+        def handler(url, data=None, token="", form=False):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise SafeError("the mailbox service answered HTTP 429")
+            return [{"id": 1492, "date": "Sun, 06 Sep 2026 18:15:02 GMT", "sender": "no-reply@telegram.org",
+                     "subject": "Telegram code: 135790", "body": {"text_plain": "135790"}, "shortlink": "18bfbb2178"}]
+
+        mail = tempmail.TempMail(request=handler)
+        box = tempmail.TempMailbox("emailbin", "abc123xyz789@emailbin.net", "", 1)
+        self.assertEqual(await mail.wait_code(box, length=6, timeout=5, interval=0.5), ["135790"])
+        self.assertEqual(state["n"], 2)
 
     async def test_wait_code_times_out_without_telegram_mail(self):
         mail = tempmail.TempMail(request=lambda *a, **k: {"list": [{"mail_id": "1", "mail_from": "shop@other.example",
@@ -531,6 +661,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["address"], second["address"]), ("tmp0@example.com", "tmp1@example.com"))
         self.assertEqual(self.service.open_box(self.a.key).address, "tmp0@example.com")
         self.assertEqual(self.service.open_box(b.key).address, "tmp1@example.com")
+        public = tempmail.TempMailbox("maildrop", "abc123xyz789@maildrop.cc", "", 1800000000)
+        self.service._save_box(self.a, public)
+        self.assertEqual(self.service.open_box(self.a.key), public)  # a public inbox has no secret
         with self.assertRaisesRegex(SafeError, "No temporary mailbox"):
             self.service.open_box(self.controller.reload().get("key", "main") if False else self.rt.registry.create().key)
 
@@ -671,6 +804,23 @@ class OwnerOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await owner_ops.run_one_shot_ops(self.rt))
         results = await self.run_ops({"id": "t264c", "ops": [{"op": "login_email_temp", "keys": ["not-a-key"]}]})
         self.assertEqual(results[0]["error"], "NoKeys")
+
+    async def test_tempmail_probe_is_read_only_and_records_one_row_per_provider(self):
+        calls = []
+
+        async def fake_probe():
+            calls.append("probe")
+            return [{"provider": "best-tempmail", "ok": True, "detail": "domains linsal.site"},
+                    {"provider": "mail.gw", "ok": False, "detail": "the mailbox service could not be reached (URLError)"}]
+
+        self.rt.tempmail.probe = fake_probe
+        results = await self.run_ops({"id": "t265p", "ops": [{"op": "tempmail_probe"}]})
+        self.assertEqual(calls, ["probe"])
+        self.assertEqual(results[0]["op"], "tempmail_probe")
+        self.assertFalse(results[0]["pending"])
+        self.assertEqual(results[0]["accounts"][1]["detail"], "the mailbox service could not be reached (URLError)")
+        self.assertEqual(self.api.requested, [])  # no Telegram request of any kind
+        self.assertFalse((self.rt.store.reload().get("notices") or []))
 
 
 if __name__ == "__main__":

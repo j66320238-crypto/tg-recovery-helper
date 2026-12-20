@@ -440,8 +440,10 @@ class LoginEmailService:
             raise SafeError("The saved temporary-mailbox record cannot be read; nothing was changed.") from None
         address = normalize_email(str(saved.get("address") or "")) if isinstance(saved, dict) else ""
         secret = str(saved.get("secret") or "") if isinstance(saved, dict) else ""
-        if not secret or len(secret) > 400:
+        if len(secret) > 400:
             raise SafeError("The saved temporary-mailbox record is incomplete; nothing was changed.")
+        # A public inbox (maildrop.cc, emailbin.net, best-tempmail free tier) has no secret:
+        # anyone who knows the address can read it, which is what a disposable mailbox is.
         return tempmail.TempMailbox(record["provider"], address, secret, record["created_at"])
 
     async def _next_destination(self, account):

@@ -1,11 +1,16 @@
 """v2.64: disposable mailbox for the owner-driven LOGIN-email change.
 
-Only three fixed HTTPS hosts are ever contacted (mail.tm, mail.gw and Guerrilla
-Mail); no address, code, subject or message text is logged or written to disk
-here. One mailbox is created for one change: Telegram emails the verification
-code to it, the code is read once and handed to the caller, and the mailbox
-credentials are sealed by the caller so the owner can read later login emails
-from the bot. This module never talks to Telegram and holds no account data.
+Six fixed HTTPS hosts are ever contacted (best-tempmail.com, mail.tm, mail.gw,
+Guerrilla Mail, maildrop.cc, emailbin.net); no address, code, subject or message
+text is logged or written to disk here. One mailbox is created for one change:
+Telegram emails the verification code to it, the code is read once and handed to
+the caller, and the mailbox credentials (where a service has any) are sealed by
+the caller so the owner can read later login emails from the bot. This module
+never talks to Telegram and holds no account data.
+
+v2.65: three more providers (best-tempmail on its own domains, the public
+inboxes of maildrop.cc and emailbin.net) and a read-only `probe()` that reports
+which providers answer from this host.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 
 from storage import SafeError
 
@@ -32,11 +38,19 @@ HTTP_TIMEOUT = 20
 POLL_SECONDS = 5
 WAIT_SECONDS = 150
 MAX_BODY = 2_000_000
-USER_AGENT = "tg-recovery-helper/2.64 (login-email change)"
+USER_AGENT = "tg-recovery-helper/2.65 (login-email change)"
+BEST = "https://api.best-tempmail.com/v1"
 MAILTM = {"mail.tm": "https://api.mail.tm", "mail.gw": "https://api.mail.gw"}
 GUERRILLA = "https://api.guerrillamail.com/ajax.php"
-PROVIDERS = ("mail.tm", "mail.gw", "guerrilla")
+MAILDROP = "https://api.maildrop.cc/graphql"
+EMAILBIN = "https://emailbin.net"
+# Order of attempts: a public inbox whose address stays valid, then best-tempmail (two-hour
+# inboxes on domains that are not on the most widely used blocklist), then the other services.
+PROVIDERS = ("emailbin", "best-tempmail", "maildrop", "mail.tm", "mail.gw", "guerrilla")
+PUBLIC_DOMAINS = {"maildrop": "maildrop.cc", "emailbin": "emailbin.net"}  # any name is a live inbox
 _ID = re.compile(r"[A-Za-z0-9_=-]{1,64}\Z")
+_LOCAL = re.compile(r"[a-z0-9]{1,64}\Z")
+_ANY_ID = re.compile(r"[^\x00-\x1f\x7f]{1,200}\Z")
 _ADDRESS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 
 
@@ -44,7 +58,7 @@ _ADDRESS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z
 class TempMailbox:
     provider: str
     address: str
-    secret: str  # mail.tm password or Guerrilla session token; never logged
+    secret: str  # mail.tm password or Guerrilla session token; empty for a public inbox; never logged
     created_at: int
 
 
@@ -86,15 +100,37 @@ def _plain(text) -> str:
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"(?s)<[^>]+>", " ", text))).strip()
 
 
+def _mime_text(data) -> str:
+    """Text of a raw message: headers dropped and quoted-printable soft line
+    breaks removed (a break could fall inside a code)."""
+    if not isinstance(data, str) or not data:
+        return ""
+    text = data.replace("\r\n", "\n")
+    head, blank, rest = text.partition("\n\n")
+    if blank and re.match(r"(?m)^[A-Za-z][A-Za-z0-9-]{1,40}: ", head):
+        text = rest
+    return re.sub(r"=\n", "", text)
+
+
 def _when(value) -> int:
+    """Unix time of a provider's date field (ISO 8601 or RFC 2822); 0 when unknown."""
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < 2**40:
         return int(value)
     if isinstance(value, str) and value:
         try:
             return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
         except (ValueError, OverflowError, OSError):
+            pass
+        try:
+            stamp = parsedate_to_datetime(value)
+            return int(stamp.timestamp()) if stamp.tzinfo else 0
+        except (TypeError, ValueError, OverflowError, OSError):
             return 0
     return 0
+
+
+def _local() -> str:
+    return "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(12))
 
 
 def _request(url: str, *, data=None, token: str = "", form: bool = False):
@@ -141,10 +177,14 @@ class TempMail:
         refused = []
         for name in ((provider,) if provider else self.providers):
             try:
+                if name == "best-tempmail":
+                    return await self._create_best()
                 if name in MAILTM:
                     return await self._create_mailtm(name)
                 if name == "guerrilla":
                     return await self._create_guerrilla()
+                if name in PUBLIC_DOMAINS:
+                    return await self._create_public(name)
                 raise SafeError("unknown mailbox provider")
             except asyncio.CancelledError:
                 raise
@@ -154,6 +194,23 @@ class TempMail:
                 log.info("Temporary mailbox provider skipped (%s): %s", type(error).__name__,
                          str(error)[:160] if isinstance(error, SafeError) else "unavailable")
         raise SafeError("No temporary mailbox could be created (" + "; ".join(refused)[:300] + "). Nothing was sent to Telegram.")
+
+    async def _create_best(self) -> TempMailbox:
+        body = {}
+        try:
+            listed = await self._call(BEST + "/domains")
+            names = listed.get("domains") if isinstance(listed, dict) else None
+            names = sorted({str(item).lower() for item in names}) if isinstance(names, list) else []
+            names = [name for name in names if _ADDRESS.fullmatch("a@" + name)]
+            if names:
+                body["domain"] = names[0]  # one fixed domain, so a refusal can be reported by name
+        except SafeError:
+            pass  # the domain list is a preference only; the service then picks a domain itself
+        data = await self._call(BEST + "/inboxes", data=body)
+        address = str(data.get("address") or "").lower() if isinstance(data, dict) else ""
+        if not _ADDRESS.fullmatch(address):
+            raise SafeError("unexpected mailbox answer")
+        return TempMailbox("best-tempmail", address, "", int(self.clock()))
 
     async def _create_mailtm(self, name: str) -> TempMailbox:
         base = MAILTM[name]
@@ -167,8 +224,7 @@ class TempMail:
         if not usable:
             raise SafeError("no active domain")
         for _ in range(3):
-            local = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(12))
-            address = local + "@" + usable[0]
+            address = _local() + "@" + usable[0]
             password = secrets.token_urlsafe(18)
             try:
                 await self._call(base + "/accounts", data={"address": address, "password": password})
@@ -186,6 +242,14 @@ class TempMail:
         if not _ADDRESS.fullmatch(address) or not _ID.fullmatch(secret):
             raise SafeError("unexpected mailbox answer")
         return TempMailbox("guerrilla", address, secret, int(self.clock()))
+
+    async def _create_public(self, name: str) -> TempMailbox:
+        """A public inbox: any unclaimed name is live. It is read once while it
+        is empty, so a blocked or unreachable service is skipped before Telegram
+        sends a code to it."""
+        box = TempMailbox(name, _local() + "@" + PUBLIC_DOMAINS[name], "", int(self.clock()))
+        await self.messages(box)
+        return box
 
     # ---- reading ----------------------------------------------------------
 
@@ -245,12 +309,89 @@ class TempMail:
                         "at": _when(item.get("mail_timestamp"))})
         return out
 
+    async def _best_messages(self, box: TempMailbox) -> list:
+        base = BEST + "/inboxes/" + urllib.parse.quote(box.address, safe="@")
+        listed = await self._call(base + "/messages?limit=20")
+        items = listed.get("messages") if isinstance(listed, dict) else None
+        if not isinstance(items, list):
+            raise SafeError("unexpected message list")
+        out = []
+        for item in items[:20]:
+            if not isinstance(item, dict) or not _ID.fullmatch(str(item.get("id") or "")):
+                continue
+            detail = await self._call(base + "/messages/" + str(item["id"]))
+            message = detail.get("message") if isinstance(detail, dict) and isinstance(detail.get("message"), dict) else {}
+            body = message.get("text") if isinstance(message.get("text"), str) else ""
+            if not body:
+                body = _plain(message.get("html"))
+            out.append({"id": str(item["id"]), "sender": str(item.get("from") or message.get("from") or ""),
+                        "subject": str(item.get("subject") or message.get("subject") or ""),
+                        "text": body, "at": _when(item.get("date") or message.get("date"))})
+        return out
+
+    def _public_local(self, box: TempMailbox) -> str:
+        """Local part of a public-inbox address, when it really is <local>@<the
+        provider's own domain>; anything else is refused before a request."""
+        local, _, domain = box.address.partition("@")
+        if domain != PUBLIC_DOMAINS.get(box.provider) or not _LOCAL.fullmatch(local):
+            raise SafeError("unexpected mailbox address")
+        return local
+
+    async def _maildrop_messages(self, box: TempMailbox) -> list:
+        local = self._public_local(box)
+        data = await self._call(MAILDROP, data={"query": '{ inbox(mailbox: "' + local + '") { id date headerfrom subject data html } }'})
+        inner = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
+        items = inner.get("inbox")
+        if not isinstance(items, list):
+            raise SafeError("unexpected message list")
+        out = []
+        for item in items[:20]:
+            if not isinstance(item, dict) or not _ANY_ID.fullmatch(str(item.get("id") or "")):
+                continue  # the id is only a key here; it never becomes part of a URL
+            out.append({"id": str(item["id"]), "sender": str(item.get("headerfrom") or ""),
+                        "subject": str(item.get("subject") or ""),
+                        "text": (_plain(item.get("html")) + " " + _mime_text(item.get("data"))).strip(),
+                        "at": _when(item.get("date"))})
+        return out
+
+    async def _emailbin_messages(self, box: TempMailbox) -> list:
+        local = self._public_local(box)
+        listed = await self._call(EMAILBIN + "/r/" + local)
+        if isinstance(listed, dict):
+            raise SafeError("the mailbox is blocked")  # {"banned": true} or an error object instead of a list
+        if not isinstance(listed, list):
+            raise SafeError("unexpected message list")
+        out = []
+        for item in listed[:20]:
+            if not isinstance(item, dict):
+                continue
+            ident = str(item.get("shortlink") or item.get("id") or "")
+            if not _ID.fullmatch(ident):
+                continue
+            body = item.get("body") if isinstance(item.get("body"), dict) else {}
+            text = body.get("text_plain") if isinstance(body.get("text_plain"), str) else ""
+            if not text:
+                text = _plain(body.get("text_html"))
+            if not text:  # a list entry without its body: the single-message route has it
+                detail = await self._call(EMAILBIN + "/s/" + ident)
+                body = detail.get("body") if isinstance(detail, dict) and isinstance(detail.get("body"), dict) else {}
+                text = body.get("text_plain") if isinstance(body.get("text_plain"), str) else _plain(body.get("text_html"))
+            out.append({"id": ident, "sender": str(item.get("sender") or ""), "subject": str(item.get("subject") or ""),
+                        "text": text, "at": _when(item.get("date"))})
+        return out
+
     async def messages(self, box: TempMailbox) -> list:
         """Every message of the mailbox, oldest first: id, sender, subject, text, at."""
-        if box.provider in MAILTM:
+        if box.provider == "best-tempmail":
+            out = await self._best_messages(box)
+        elif box.provider in MAILTM:
             out = await self._mailtm_messages(box)
         elif box.provider == "guerrilla":
             out = await self._guerrilla_messages(box)
+        elif box.provider == "maildrop":
+            out = await self._maildrop_messages(box)
+        elif box.provider == "emailbin":
+            out = await self._emailbin_messages(box)
         else:
             raise SafeError("unknown mailbox provider")
         return sorted(out, key=lambda item: (item["at"], item["id"]))
@@ -261,8 +402,15 @@ class TempMail:
         deadline = time.monotonic() + max(1.0, float(timeout))
         seen: set = set()
         while True:
+            try:
+                messages = await self.messages(box)
+            except SafeError as error:
+                if "HTTP 429" in str(error) and time.monotonic() < deadline:
+                    await asyncio.sleep(max(0.5, float(interval)) * 2)  # rate-limited: keep polling until the deadline
+                    continue
+                raise
             found: list = []
-            for message in await self.messages(box):
+            for message in messages:
                 if message["id"] in seen:
                     continue
                 seen.add(message["id"])
@@ -282,3 +430,53 @@ class TempMail:
             out.append({"sender": message["sender"][:120], "subject": message["subject"][:160], "at": message["at"],
                         "code": extract_code(message["subject"], message["text"], 0)})
         return list(reversed(out))
+
+    # ---- read-only reachability --------------------------------------------
+
+    async def probe(self) -> list:
+        """Which providers answer from this host (no Telegram, no account): one
+        row per provider with a short fixed detail or the service's reason."""
+        rows = []
+        for name in self.providers:
+            row = {"provider": name, "ok": False, "detail": ""}
+            try:
+                row["detail"] = await self._probe_one(name)
+                row["ok"] = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                row["detail"] = str(error)[:120] if isinstance(error, SafeError) else type(error).__name__
+            rows.append(row)
+        return rows
+
+    async def _probe_one(self, name: str) -> str:
+        if name == "best-tempmail":
+            data = await self._call(BEST + "/domains")
+            domains = data.get("domains") if isinstance(data, dict) else None
+            if not isinstance(domains, list):
+                raise SafeError("unexpected domain list")
+            return "domains " + ", ".join(sorted(str(item) for item in domains)[:8])
+        if name in MAILTM:
+            data = await self._call(MAILTM[name] + "/domains")
+            members = data if isinstance(data, list) else (data.get("hydra:member") if isinstance(data, dict) else None)
+            if not isinstance(members, list):
+                raise SafeError("unexpected domain list")
+            return "domains " + ", ".join(sorted(str(item.get("domain")) for item in members if isinstance(item, dict))[:8])
+        if name == "guerrilla":
+            data = await self._call(GUERRILLA + "?f=get_email_address")
+            address = str(data.get("email_addr") or "").lower() if isinstance(data, dict) else ""
+            if not _ADDRESS.fullmatch(address):
+                raise SafeError("unexpected mailbox answer")
+            return "domain " + address.split("@", 1)[1]
+        if name == "maildrop":
+            data = await self._call(MAILDROP, data={"query": "{ status }"})
+            status = data.get("data", {}).get("status") if isinstance(data, dict) and isinstance(data.get("data"), dict) else None
+            if not isinstance(status, str):
+                raise SafeError("unexpected answer")
+            return status[:40]
+        if name == "emailbin":
+            listed = await self._call(EMAILBIN + "/r/" + _local())
+            if not isinstance(listed, list):
+                raise SafeError("unexpected message list")
+            return "list ok"
+        raise SafeError("unknown mailbox provider")
