@@ -37,6 +37,7 @@ from login_guard import LoginGuard, autolock_screen, parse_duration, protection_
 from otp_forward import ENABLED_KEY as OTP_ENABLED_KEY, OtpForwarder, otp_screen
 from login_email import (CACHE_KEY, LoginEmailService, change_state, email_lines, email_screen,
                          info_cache, masked_email)
+from tempmail import TempMail
 from ui_state import pin_owner_message, restore as restore_ui, save as save_ui, durable_handler
 from backup import AutoBackup
 from host_switch import (current_host_key, current_host_label, load_hosts, perform_switch,
@@ -49,7 +50,7 @@ from add_id import AddIdService, AddIdStopped
 from device_reset import DeviceResetService, confirm_screen
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.63"
+VERSION = "2.64"
 AUDIT_TIMEOUT = 120            # v2.62: one account's reset check, including the wait for its own lock
 RESET_MONITOR_MIN = 3600       # v2.62: never poll faster than hourly
 RESET_MONITOR_MAX = 21600      # v2.62: never wait longer than six hours between two passes
@@ -199,6 +200,7 @@ class Runtime:
         self.guard = LoginGuard(self.registry, self.store)
         self.guard_task = None
         self.email = LoginEmailService(self.registry, self.store)
+        self.tempmail = TempMail()  # v2.64: disposable mailbox for the one-tap login-email change
         self.otp_forward = OtpForwarder(self.registry, self.store)
         self.device_reset = DeviceResetService(self.registry, self.store)  # v2.56: End other devices + retry
         self.device_reset_task = None
@@ -707,9 +709,9 @@ HELP = (
     "Fetch OTP works only while the lock is OFF. Alert switches never disable the lock.\n\n"
     "LOGIN EMAIL\n"
     "/email (and dashboards) show Login email plus a separate 2FA recovery-email status. Only an EXISTING login email can be "
-    "changed: enter the new address, press Send code, then enter the code EMAILED to it. NOT SET means no sign-in/SMS setup is "
-    "started. Login email is NOT the 2FA recovery email and never bypasses password recovery. Address/code pass through this "
-    "private chat; codes are never echoed or saved.\n\n"
+    "changed: type the new address and the code EMAILED to it, or use Change LOGIN mail (temp mail) - one button that creates "
+    "a disposable mailbox, reads the code there and confirms it. NOT SET starts no sign-in/SMS setup. Login email is NOT the "
+    "2FA recovery email and never bypasses password recovery. Codes are never saved.\n\n"
 )
 @durable_handler
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1053,11 +1055,82 @@ async def email_cancel_action(update, context, key):
                               "and a code already emailed can still be used from Resume until it expires.")
 
 
+async def email_temp_action(update, context, key, *, go=False):
+    """v2.64: one-tap LOGIN-email change through a new disposable mailbox."""
+    rt = runtime_of(context)
+    rt.registry.select(key)
+    account = rt.current
+    clear_draft(context)
+    if not go:
+        state = await rt.email.begin(account.key)  # Fresh official status; refuses NOT SET/unsupported.
+        if state["stage"] in EMAIL_RESUME:
+            await email_action(update, context, key=account.key,
+                               notice="A saved login-email step already exists for this account. Nothing was resent. "
+                                      "Use Resume or Stop LOCAL input on the screen below.")
+            return
+        await reply(update, context,
+            "CHANGE LOGIN EMAIL TO A TEMPORARY MAILBOX\n" + account.label() + "\n" +
+            "\n".join(email_lines(account.store.reload())) +
+            "\n\nThe bot creates a new disposable mailbox, asks Telegram to email the verification code to it, reads that code "
+            "once, confirms the change and then reads the status back. Only the LOGIN email changes: the 2FA password, the 2FA "
+            "recovery email, saved jobs and protection lock stay as they are, and no session is logged out. Sign-in codes for "
+            "this account will go to the new mailbox.\n\nStart it now?",
+            Markup([[Button("Yes, change it now", callback_data=f"acct:{account.key}:emailtempgo")],
+                    [Button("Back to Email", callback_data=f"acct:{account.key}:email")]]),
+            show_active=False, wait_notice=False)
+        return
+    await reply(update, context, "Creating a temporary mailbox and asking Telegram for the verification code. "
+                                 "This can take up to two minutes; nothing else is needed from you.",
+                show_active=False, wait_notice=False)
+    try:
+        result = await rt.email.change_to_tempmail(account.key, rt.tempmail)
+    except SafeError as error:
+        await email_action(update, context, key=account.key, notice="LOGIN EMAIL NOT CHANGED\n\n" + str(error))
+        return
+    except Exception as error:  # An unexpected failure is never reported as a change.
+        await email_action(update, context, key=account.key,
+                           notice="LOGIN EMAIL NOT CHANGED\n\nUnexpected error (" + type(error).__name__ +
+                                  "). Check the Email screen before trying again.")
+        return
+    await email_action(update, context, key=account.key,
+                       notice="LOGIN EMAIL UPDATED\n\nTelegram confirmed the new login email " + result["pattern"] +
+                              " (" + result["provider"] + " temporary mailbox)" +
+                              ("" if result["readback"] == 1 else "; the status read-back did not answer, so refresh it later") +
+                              ". Your 2FA password, 2FA recovery email, saved jobs and protection lock were not changed, and no "
+                              "session was logged out. The mailbox stays readable from this screen.")
+
+
+async def email_box_action(update, context, key, *, address=False):
+    """v2.64: the disposable mailbox saved for one account (address, or its latest mail)."""
+    rt = runtime_of(context)
+    rt.registry.get(key)  # A stale/removed account must never fall back.
+    try:
+        box = rt.email.open_box(key)
+        if address:
+            await reply(update, context, "TEMPORARY MAILBOX\n" + box.address + "\nProvider: " + box.provider +
+                        "\n\nSign-in codes for this account are emailed here. The mailbox credentials stay sealed in this bot.",
+                        show_active=False, wait_notice=False)
+            return
+        messages = await rt.tempmail.latest(box)
+    except SafeError as error:
+        await email_action(update, context, key=key, notice=str(error))
+        return
+    lines = ["TEMPORARY MAILBOX — latest mail", box.address, ""]
+    if not messages:
+        lines.append("No mail has arrived yet.")
+    for item in messages:
+        lines.append(stamp(item["at"]) + " — " + (item["sender"] or "unknown sender") + "\n" +
+                     (item["subject"] or "(no subject)") + (("\nCode: " + item["code"]) if item["code"] else ""))
+    lines += ["", "Only you see this; the mailbox is disposable."]
+    await reply(update, context, "\n".join(lines), show_active=False, wait_notice=False)
+
+
 async def account_option(update, context, key, action):
     actions = {"refresh", "more", "reset", "live", "check", "cancel", "spam", "verify", "session", "remove", "set",
                "alerts", "alerts_on", "alerts_off", "guard", "guard_on", "guard_off", "devices",
                "autolock", "otpfwd", "otpfwd_on", "otpfwd_off", "otpfwd_retry", "otpfwd_hold",
                "email", "emailrefresh", "emailchange", "emailresume", "emailcancel", "fetchotp",
+               "emailtemp", "emailtempgo", "emailbox", "emailaddr",
                "devreset", "devresetc", "devresetx"}
     if action not in actions:
         raise SafeError("This account option has expired. Open My IDs again.")
@@ -1100,12 +1173,17 @@ async def account_option(update, context, key, action):
         if action != "guard": await rt.guard.set_lock(key, action == "guard_on")
         await protection_action(update, context, key=key)
         return
-    if action in ("email", "emailrefresh", "emailchange", "emailresume", "emailcancel"):
+    if action in ("email", "emailrefresh", "emailchange", "emailresume", "emailcancel",
+                  "emailtemp", "emailtempgo", "emailbox", "emailaddr"):
         rt.registry.get(key)  # A stale/removed account must never fall back.
         if action == "email": await email_action(update, context, key=key)
         elif action == "emailrefresh": await email_action(update, context, key=key, refresh=True)
         elif action == "emailchange": await email_change_action(update, context, key)
         elif action == "emailresume": await email_resume_action(update, context, key)
+        elif action == "emailtemp": await email_temp_action(update, context, key)
+        elif action == "emailtempgo": await email_temp_action(update, context, key, go=True)
+        elif action == "emailbox": await email_box_action(update, context, key)
+        elif action == "emailaddr": await email_box_action(update, context, key, address=True)
         else: await email_cancel_action(update, context, key)
         return
     if action in ("alerts", "alerts_on", "alerts_off"):

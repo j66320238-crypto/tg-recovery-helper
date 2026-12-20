@@ -566,6 +566,11 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
             guard = d.get("protection_state") if isinstance(d.get("protection_state"), dict) else {}
             alerts = d.get("security_alerts_state") if isinstance(d.get("security_alerts_state"), dict) else {}
             email = d.get("email_info") if isinstance(d.get("email_info"), dict) else {}
+            change = d.get("login_email_change") if isinstance(d.get("login_email_change"), dict) else {}
+            tempbox = d.get("login_email_tempbox") if isinstance(d.get("login_email_tempbox"), dict) else {}
+            pattern = email.get("login_pattern")
+            temp_provider = tempbox.get("provider")
+            temp_confirmed = tempbox.get("confirmed_at")
             notices = d.get("notices") if isinstance(d.get("notices"), list) else []
             payload["accounts"].append({
                 "key": str(key),
@@ -584,6 +589,15 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "guard_error": _safe_word(guard.get("error")),
                 "alerts_error": _safe_word(alerts.get("error")),
                 "email_error": _safe_word(email.get("error")),
+                # v2.64: the login-email status words and the masked pattern only
+                # (never an address), the saved change stage and the disposable
+                # mailbox provider, so the one-tap change can be verified here.
+                "email_status": (email.get("login_status") if email.get("login_status") in ("unknown", "set", "not_set", "unsupported") else ""),
+                "email_pattern": (pattern if isinstance(pattern, str) and re.fullmatch(r"[a-z0-9*]\*{3}@[a-z0-9*]\*{3}\.[a-z]{2,12}", pattern) else ""),
+                "email_checked_at": (email.get("checked_at") if type(email.get("checked_at")) is int else 0),
+                "email_stage": (change.get("stage") if change.get("stage") in ("idle", "confirm_send", "sending", "send_uncertain", "awaiting_code", "verifying", "verify_uncertain", "completed", "expired", "cancelled", "failed") else ""),
+                "email_tempbox": (temp_provider if isinstance(temp_provider, str) and re.fullmatch(r"[a-z0-9.]{1,20}", temp_provider) else ""),
+                "email_tempbox_confirmed_at": (temp_confirmed if type(temp_confirmed) is int else 0),
                 "notices_pending": len(notices),
                 # v2.56: Telegram no longer accepts this account's session.
                 "session_dead": any(

@@ -4,28 +4,42 @@ Only GetPassword, SendVerifyEmailCode(LoginChange) and VerifyEmail(LoginChange)
 are used. No sign-in, phone/SMS-code request, login-email reset helper, password update,
 logout, session revocation or account-deletion method exists in this feature.
 Codes exist only transiently in the caller/RPC; never journaled or echoed.
+
+v2.64: `change_to_tempmail` is the one-tap form. It creates a disposable mailbox
+(`tempmail.py`), asks Telegram to email the code there, reads the code once and
+confirms the change; a second GetPassword then reads the login-email status back,
+so a confirmation Telegram did not really apply is reported as a failure. The
+mailbox credentials stay sealed in the account's own store (`login_email_tempbox`).
 """
 from __future__ import annotations
 
 import asyncio
 import copy
 import hmac
+import json
 import logging
 import re
 import secrets
 import time
 from dataclasses import dataclass
 
+import tempmail
 from security_alerts import retry_delay, stamp
 from storage import SafeError
 
 CACHE_KEY = "email_info"
 STATE_KEY = "login_email_change"
+TEMP_KEY = "login_email_tempbox"
 TTL = 600
 RPC_TIMEOUT = 25
 SEND_COOLDOWN = 120
 MAX_SENDS_PER_HOUR = 3
 MAX_CODE_ATTEMPTS = 3
+RESUME = ("sending", "send_uncertain", "awaiting_code", "verifying", "verify_uncertain")
+ADDRESS_REFUSED = ("emailinvalid", "emailnotallowed")  # Telegram rejected the address itself; no email was sent
+TEMP_PAUSE = 5        # seconds between two mailbox providers
+TEMP_RETRY_PAUSE = 6  # Telegram's own short pause between two code attempts
+TEMP_RETRIES = 2      # code candidates tried for one request
 log = logging.getLogger(__name__)
 
 
@@ -81,6 +95,26 @@ def _error(value):
         raise SafeError("Email errors may contain a class name only, not private values.")
 
 
+def _rpc_name(error) -> str:
+    """Class name plus Telegram's own RPC code (EMAIL_INVALID ...), lower-case
+    and without punctuation; never a value, a message body or an address. A saved
+    label (a plain string) is normalised the same way."""
+    text = error if isinstance(error, str) else type(error).__name__
+    code = "" if isinstance(error, str) else getattr(error, "message", "")
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,59}", code):
+        text += "_" + code
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _rpc_label(error) -> str:
+    """The fixed name saved for a failed request: Telegram's RPC code when it
+    has one, otherwise the exception class."""
+    code = getattr(error, "message", "")
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{2,59}", code):
+        return code[:80]
+    return type(error).__name__[:80]
+
+
 def _pattern(value):
     if value not in ("", "Configured (hidden)") and (not isinstance(value, str) or not re.fullmatch(r"[a-z0-9*]\*{3}@[a-z0-9*]\*{3}\.[a-z]{2,12}", value)):
         raise SafeError("An unmasked email pattern was rejected.")
@@ -126,18 +160,35 @@ def change_state(data):
     state = {"stage": "idle", "target_user_id": 0, "nonce": "", "created_at": 0, "expires_at": 0,
              "encrypted_email": "", "new_pattern": "", "before_pattern": "", "code_length": 0,
              "code_attempts": 0, "verify_retry_at": 0, "last_request_at": 0, "window_at": 0,
-             "window_count": 0, "retry_at": 0, "error": "", "last_success_at": 0}
+             "window_count": 0, "retry_at": 0, "error": "", "last_success_at": 0, "readback": 0}
     raw = data.get(STATE_KEY, {})
     if not isinstance(raw, dict) or set(raw) - set(state): raise SafeError("Login-email journal is invalid; no change was guessed.")
     state.update(copy.deepcopy(raw))
     if state["stage"] not in ("idle", "confirm_send", "sending", "send_uncertain", "awaiting_code", "verifying", "verify_uncertain", "completed", "expired", "cancelled", "failed"):
         raise SafeError("Invalid login-email stage.")
-    for key in ("target_user_id", "created_at", "expires_at", "code_length", "code_attempts", "verify_retry_at", "last_request_at", "window_at", "window_count", "retry_at", "last_success_at"): _number(state[key])
+    for key in ("target_user_id", "created_at", "expires_at", "code_length", "code_attempts", "verify_retry_at", "last_request_at", "window_at", "window_count", "retry_at", "last_success_at", "readback"): _number(state[key])
     if not isinstance(state["nonce"], str) or state["nonce"] and not re.fullmatch(r"[a-f0-9]{16}", state["nonce"]): raise SafeError("Invalid email confirmation token.")
     encrypted = state["encrypted_email"]
     if not isinstance(encrypted, str) or encrypted and (not encrypted.startswith("fernet:") or len(encrypted) > 3000): raise SafeError("Only an encrypted destination may enter the email journal.")
     _pattern(state["new_pattern"]); _pattern(state["before_pattern"]); _error(state["error"])
     if state["code_length"] > 16: raise SafeError("Unsupported email verification-code length.")
+    return state
+
+
+def tempbox_state(data):
+    """v2.64: the disposable mailbox saved for one account. Only the sealed
+    credentials and the masked address are ever stored."""
+    state = {"provider": "", "created_at": 0, "confirmed_at": 0, "sealed": "", "pattern": ""}
+    raw = data.get(TEMP_KEY, {})
+    if not isinstance(raw, dict) or set(raw) - set(state):
+        raise SafeError("The saved temporary-mailbox record is invalid; nothing was changed.")
+    state.update(copy.deepcopy(raw))
+    _number(state["created_at"]); _number(state["confirmed_at"]); _pattern(state["pattern"])
+    if not isinstance(state["provider"], str) or state["provider"] and not re.fullmatch(r"[a-z0-9.]{1,20}", state["provider"]):
+        raise SafeError("Invalid temporary-mailbox provider name.")
+    sealed = state["sealed"]
+    if not isinstance(sealed, str) or sealed and (not sealed.startswith("fernet:") or len(sealed) > 3000):
+        raise SafeError("Only an encrypted mailbox record may be saved.")
     return state
 
 
@@ -249,7 +300,7 @@ class LoginEmailService:
     def _destination(self, state): return normalize_email(self.vault.open(state["encrypted_email"]))
 
     def _failed(self, account, state, error, stage):
-        state.update(stage=stage, error=type(error).__name__[:80], retry_at=int(self.clock()) + retry_delay(error))
+        state.update(stage=stage, error=_rpc_label(error), retry_at=int(self.clock()) + retry_delay(error))
         self._save(account, state)
         log.warning("Login-email operation deferred (%s); no address/code/exception values logged", type(error).__name__)
 
@@ -283,7 +334,7 @@ class LoginEmailService:
                 self._failed(account, state, error, "send_uncertain")
                 raise  # A controlled response-shape failure is never success.
             except Exception as error:
-                name = type(error).__name__.lower()
+                name = _rpc_name(error)
                 definite = any(x in name for x in ("emailinvalid", "emailnotallowed", "emailnotsetup", "flood", "slowmode"))
                 self._failed(account, state, error, "confirm_send" if definite else "send_uncertain")
                 if "emailnotsetup" in name: raise SafeError("Telegram refused change: no existing login email is set. No setup/sign-in fallback was attempted.") from None
@@ -309,9 +360,25 @@ class LoginEmailService:
                 receipt = await asyncio.wait_for(adapter.confirm_login_email_code(code, destination), RPC_TIMEOUT)
                 if not isinstance(receipt, LoginEmailReceipt) or receipt.confirmed is not True:
                     raise SafeError("Telegram did not return a matching login-email confirmation.")
-                cache = email_cache(account.store.reload())
-                cache.update(checked_at=int(self.clock()), login_status="set", login_pattern=masked_email(destination), error="", retry_at=0)
-                state.update(stage="completed", encrypted_email="", nonce="", expires_at=0, retry_at=0, error="", last_success_at=int(self.clock()))
+                # v2.64: read the login-email status back from Telegram. The
+                # confirmation is only a success when the account really shows
+                # the new address; a status read that fails keeps the receipt
+                # (readback 2) and is reported as such to the caller.
+                cache, readback = email_cache(account.store.reload()), 1
+                try:
+                    fresh = await self._info_locked(account)
+                except asyncio.CancelledError:
+                    raise
+                except SafeError:
+                    fresh = None
+                    readback = 2
+                    cache.update(checked_at=int(self.clock()), login_status="set", login_pattern=masked_email(destination), error="", retry_at=0)
+                if fresh is not None:
+                    if fresh["login_status"] != "set" or fresh["login_pattern"] != masked_email(destination):
+                        raise SafeError("Telegram returned a confirmation, but this account's login-email status still shows a different address. "
+                                        "Nothing else was changed. Check the official app before starting another request.")
+                    cache = fresh
+                state.update(stage="completed", encrypted_email="", nonce="", expires_at=0, retry_at=0, error="", last_success_at=int(self.clock()), readback=readback)
                 account.store.update(**{CACHE_KEY: cache, STATE_KEY: change_state({STATE_KEY: state})})
                 return state
             except asyncio.CancelledError: raise
@@ -319,9 +386,9 @@ class LoginEmailService:
                 self._failed(account, state, error, "verify_uncertain")
                 raise  # No automatic replay and no success claim for a rejected receipt.
             except Exception as error:
-                name = type(error).__name__.lower()
+                name = _rpc_name(error)
                 invalid = "codeinvalid" in name or "emailcodeinvalid" in name
-                expired = "verifyexpired" in name or "codeexpired" in name
+                expired = "verifyexpired" in name or "codeexpired" in name or "hashexpired" in name
                 flood = "flood" in name or "slowmode" in name
                 stage = "awaiting_code" if invalid or flood else "expired" if expired else "verify_uncertain"
                 self._failed(account, state, error, stage)
@@ -336,6 +403,102 @@ class LoginEmailService:
             finally:
                 code = ""; destination = ""  # Best effort: Python/cloud chats are not secure erasure.
 
+    # ---- v2.64: one-tap change through a disposable mailbox ----------------
+
+    def _save_box(self, account, box, confirmed_at=0):
+        record = {"provider": box.provider, "created_at": int(box.created_at), "confirmed_at": int(confirmed_at),
+                  "sealed": self.vault.seal(json.dumps({"address": box.address, "secret": box.secret})),
+                  "pattern": masked_email(box.address)}
+        account.store.update(**{TEMP_KEY: tempbox_state({TEMP_KEY: record})})
+
+    def open_box(self, key) -> tempmail.TempMailbox:
+        """The mailbox saved for this account (sealed credentials opened locally)."""
+        account = self.registry.get(key)
+        record = tempbox_state(account.store.reload())
+        if not record["sealed"]:
+            raise SafeError("No temporary mailbox is saved for this account.")
+        try:
+            saved = json.loads(self.vault.open(record["sealed"]))
+        except ValueError:
+            raise SafeError("The saved temporary-mailbox record cannot be read; nothing was changed.") from None
+        address = normalize_email(str(saved.get("address") or "")) if isinstance(saved, dict) else ""
+        secret = str(saved.get("secret") or "") if isinstance(saved, dict) else ""
+        if not secret or len(secret) > 400:
+            raise SafeError("The saved temporary-mailbox record is incomplete; nothing was changed.")
+        return tempmail.TempMailbox(record["provider"], address, secret, record["created_at"])
+
+    async def _next_destination(self, account):
+        """After Telegram refused an address no email was sent, so the next
+        address may be tried at once; the hourly request counter is kept."""
+        async with account.engine.lock:
+            state = change_state(account.store.reload())
+            if state["stage"] == "confirm_send" and any(x in _rpc_name(state["error"]) for x in ADDRESS_REFUSED):
+                state.update(last_request_at=0, retry_at=0)
+                self._save(account, state)
+                return True
+            return False
+
+    async def change_to_tempmail(self, key, mail, *, wait=tempmail.WAIT_SECONDS, interval=tempmail.POLL_SECONDS):
+        """New disposable mailbox -> Telegram's emailed code -> confirmation ->
+        status read-back. Returns the result; every failure raises SafeError and
+        never claims a change that Telegram did not confirm."""
+        account = self.registry.get(key)
+        state = await self.begin(key)  # Fresh official status; refuses NOT SET/unsupported/sensitive phase.
+        if state["stage"] in RESUME:
+            raise SafeError("A saved login-email step already exists for this account. Resume it or stop local input first; nothing was resent.")
+        refused, tried = [], 0
+        for provider in mail.providers:
+            try:
+                box = await mail.create(provider)
+            except SafeError:
+                refused.append(provider + " unavailable")
+                continue
+            tried += 1
+            self._save_box(account, box)  # Readable from the Email screen even if the code never arrives.
+            prepared = await self.prepare(key, box.address)
+            try:
+                sent = await self.send(key, prepared["nonce"])
+            except SafeError:
+                if not await self._next_destination(account):
+                    raise
+                refused.append(provider + " address refused by Telegram")
+                await asyncio.sleep(TEMP_PAUSE)
+                continue
+            try:
+                candidates = await mail.wait_code(box, length=sent["code_length"], timeout=wait, interval=interval)
+            except asyncio.CancelledError:
+                raise
+            except SafeError as error:
+                raise SafeError("Telegram accepted the request, but the code could not be read from the temporary mailbox ("
+                                + str(error) + "). The step is saved, nothing is resent automatically, and the mailbox stays "
+                                "readable from the Email screen.") from None
+            done, problem = None, ""
+            for code in candidates[:TEMP_RETRIES]:
+                try:
+                    done = await self.verify(key, sent["nonce"], code)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except SafeError as error:
+                    problem = str(error)
+                    if "did not accept the emailed code" not in problem:
+                        raise
+                    await asyncio.sleep(TEMP_RETRY_PAUSE)
+            code = ""
+            if done is None:
+                raise SafeError(problem or "Telegram did not accept the emailed code.")
+            try:
+                self._save_box(account, box, done["last_success_at"])
+            except SafeError as error:  # The change is confirmed; only the mailbox note is missing.
+                log.warning("Temporary mailbox note could not be saved (%s)", type(error).__name__)
+            log.info("Login email changed through a temporary mailbox; status read-back %s",
+                     "confirmed" if done["readback"] == 1 else "delayed")
+            return {"ok": True, "provider": box.provider, "address": box.address, "pattern": masked_email(box.address),
+                    "before": done["before_pattern"], "changed_at": done["last_success_at"], "readback": done["readback"]}
+        if not tried:
+            raise SafeError("No temporary mailbox could be created (" + ", ".join(refused) + "). Nothing was sent to Telegram; the login email was NOT changed.")
+        raise SafeError("Telegram refused every temporary address that was tried (" + ", ".join(refused) + "). The login email was NOT changed.")
+
     async def cancel_local(self, key):
         account = self.registry.get(key)
         async with account.engine.lock:
@@ -347,6 +510,8 @@ class LoginEmailService:
 def email_screen(account):
     from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
     data = account.store.reload(); cache = email_cache(data); state = change_state(data)
+    try: box = tempbox_state(data)
+    except SafeError: box = tempbox_state({})
     lines = ["LOGIN EMAIL", account.label(), *email_lines(data), "Checked: " + stamp(cache["checked_at"]), "",
              "Login email receives sign-in codes; it is NOT your 2FA recovery email. Changing it does not bypass password recovery."]
     if cache["retry_at"] > int(time.time()):
@@ -355,7 +520,16 @@ def email_screen(account):
         lines.append("Email-change retry allowed after: " + stamp(state["retry_at"]))
     if state["stage"] == "completed" and state["last_success_at"]:
         lines.append("Last confirmed change: " + stamp(state["last_success_at"]))
+    if box["sealed"]:
+        if box["confirmed_at"] and box["pattern"] == cache["login_pattern"]:
+            note = " — set as login email " + stamp(box["confirmed_at"])
+        else:
+            note = " — created " + stamp(box["created_at"]) + "; not the current login email"
+        lines.append("Temporary mailbox (" + box["provider"] + "): " + box["pattern"] + note)
     rows = [[Button("Refresh email status", callback_data=f"acct:{account.key}:emailrefresh")]]
+    if box["sealed"]:
+        rows.append([Button("Temp mailbox: latest mail", callback_data=f"acct:{account.key}:emailbox"),
+                     Button("Temp mailbox address", callback_data=f"acct:{account.key}:emailaddr")])
     active = state["stage"] in ("confirm_send", "sending", "send_uncertain", "awaiting_code", "verifying", "verify_uncertain")
     if active:
         lines += ["", "Saved email step: " + state["stage"].replace("_", " "), "Destination: " + state["new_pattern"],
@@ -365,7 +539,8 @@ def email_screen(account):
         else: rows.append([Button("Resume email step", callback_data=f"acct:{account.key}:emailresume")])
         rows.append([Button("Stop LOCAL email input", callback_data=f"acct:{account.key}:emailcancel")])
     elif cache["login_status"] == "set" and not cache["error"]:
-        rows.append([Button("Change LOGIN email", callback_data=f"acct:{account.key}:emailchange")])
+        rows.append([Button("Change LOGIN mail (temp mail, 1 tap)", callback_data=f"acct:{account.key}:emailtemp"),
+                     Button("Change LOGIN email", callback_data=f"acct:{account.key}:emailchange")])
     else:
         lines.append("Only an existing login email can be changed here. If NOT SET, use the official app's setup when Telegram offers it; this bot never creates a login/SMS flow.")
     rows += [[Button("Open account", callback_data="account:" + account.key), Button("My IDs", callback_data="myids")]]

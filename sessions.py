@@ -366,7 +366,10 @@ class TelethonAdapter:
         result = await self.client(functions.account.VerifyEmailRequest(
             purpose=types.EmailVerifyPurposeLoginChange(),
             verification=types.EmailVerificationCode(code=code)))
-        if type(result).__name__ != "EmailVerified":
+        # v2.64: a LOGIN-email change is answered with account.emailVerifiedLogin
+        # (the email plus the login code Telegram sends to it); the plain
+        # account.emailVerified is accepted too. Anything else is not success.
+        if type(result).__name__ not in ("EmailVerified", "EmailVerifiedLogin"):
             raise SafeError("Telegram did not return the expected login-email confirmation.")
         return LoginEmailReceipt(True, "")
 
@@ -990,7 +993,8 @@ class PyrogramAdapter:
         result = await self.client.invoke(raw.functions.account.VerifyEmail(
             purpose=raw.types.EmailVerifyPurposeLoginChange(),
             verification=raw.types.EmailVerificationCode(code=code)))
-        if type(result).__name__ != "EmailVerified":
+        # v2.64: see the Telethon adapter - emailVerifiedLogin is the login-email answer.
+        if type(result).__name__ not in ("EmailVerified", "EmailVerifiedLogin"):
             raise SafeError("Telegram did not return the expected login-email confirmation.")
         return LoginEmailReceipt(True, "")
 

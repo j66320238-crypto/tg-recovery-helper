@@ -37,6 +37,15 @@ profiles that were removed from the bot, marked `in_roster: false`) and the
 reset monitor's own record - status words, timestamps, the last four digits of
 the saved number and of the Telegram id, error classes and the short reset
 event history. No session is opened and nothing is changed.
+`login_email_temp` changes the LOGIN email of the profiles named by their exact
+keys to a NEW disposable mailbox: the bot creates the mailbox, asks Telegram to
+email the verification code there, reads the code once, confirms it and then
+reads the login-email status back. Only the login email changes - no 2FA
+password, no 2FA recovery email, no session, no other account. An account
+without a login email is refused by Telegram's own status and reported as
+unchanged, and a confirmation the status does not show is never called success.
+It runs beside the workers and writes one row per profile into this id's record
+when it finishes (`pending` turns false).
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -457,6 +466,56 @@ async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None,
         log.warning("%s stopped (%s)", ("One-shot " + kind) if op_id else "Boost run", type(error).__name__)
 
 
+def _login_email_summary(rows: list) -> str:
+    """One bounded notice for the owner (masked addresses only)."""
+    lines = ["LOGIN EMAIL — temporary mailbox", ""]
+    for row in rows:
+        who = str(row.get("label") or row.get("key") or "?")
+        if row.get("ok"):
+            lines.append(who + ": changed to " + str(row.get("pattern") or "?") + " (" + str(row.get("provider") or "") + ").")
+        else:
+            lines.append(who + ": NOT changed — " + str(row.get("error") or "error"))
+    lines += ["", "Only the login email changed. The full address is on the account's Email screen (Temp mailbox address)."]
+    return "\n".join(lines)
+
+
+async def _login_email_temp_job(rt, op_id: str, keys, app=None) -> None:
+    """v2.64 deferred job: LOGIN email of the named profiles -> a new temporary mailbox."""
+    rows = []
+    try:
+        for key in keys:
+            row = {"key": key, "ok": False}
+            try:
+                account = rt.registry.get(key)
+                row["label"] = str(account.store.reload().get("label") or key)
+                result = await asyncio.wait_for(rt.email.change_to_tempmail(key, rt.tempmail), 900)
+                row.update(ok=True, provider=result["provider"], pattern=result["pattern"], before=result["before"],
+                           changed_at=result["changed_at"], readback=result["readback"])
+            except asyncio.CancelledError:
+                raise
+            except SafeError as error:
+                row["error"] = _one_line(str(error), 240)
+            except Exception as error:
+                row["error"] = _class(error)
+            rows.append(row)
+            await asyncio.sleep(3)
+        try:
+            _finish_record(rt.store, op_id, "login_email_temp", rows)
+        except Exception as error:
+            log.warning("One-shot login_email_temp result could not be recorded (%s)", type(error).__name__)
+        rt.store.queue(_login_email_summary(rows))
+        log.info("One-shot login_email_temp finished for %s account(s)", len(rows))
+        if app is not None:
+            try:
+                await rt.flush(app)
+            except Exception as error:
+                log.warning("Login-email summary could not be delivered (%s)", type(error).__name__)
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        log.warning("One-shot login_email_temp stopped (%s)", type(error).__name__)
+
+
 def _int0(value) -> int:
     try:
         return int(value or 0)
@@ -691,6 +750,7 @@ async def run_one_shot_ops(rt, app=None) -> bool:
         return False
     results = []
     deferred = []
+    email_keys = []
     for op in ops[:MAX_OPS]:
         if not isinstance(op, dict):
             continue
@@ -705,6 +765,14 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _premium_info(rt, str(op.get("key") or "")))
         elif kind == "reset_report":
             results.append(await _reset_report(rt))
+        elif kind == "login_email_temp":
+            raw_keys = op.get("keys") if isinstance(op.get("keys"), list) else ([op.get("key")] if op.get("key") else [])
+            keys = [str(item) for item in raw_keys[:MAX_KEYS] if isinstance(item, str) and _KEY.fullmatch(item)]
+            if not keys:
+                results.append({"op": kind, "ok": False, "error": "NoKeys"})
+                continue
+            email_keys = keys
+            results.append({"op": kind, "ok": True, "pending": True, "accounts": len(keys)})
         elif kind == "premium_all":
             deferred.append(("premium_all", None, False, frozenset()))
             results.append({"op": kind, "ok": True, "pending": True, "accounts": len(rt.registry.keys())})
@@ -734,6 +802,10 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             del record[old]
     store.update(**{STATE_KEY: record})
     # Deferred jobs start only now, so the pending record already exists when they finish.
+    if email_keys:
+        task = asyncio.create_task(_login_email_temp_job(rt, op_id, email_keys, app))
+        _TASKS.add(task)
+        task.add_done_callback(_TASKS.discard)
     for kind, target, move, leave_keys in deferred:
         if kind == "premium_all":
             task = asyncio.create_task(_premium_all_job(rt, op_id, app))

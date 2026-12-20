@@ -122,6 +122,7 @@ def account_keyboard(key: str, data: dict, *, more: bool = False) -> Markup:
         rows.append([account_button(key, "reset", "Reset password"), account_button(key, "check", "Check saved job")])
     rows += [
         [account_button(key, "email", "Email"), account_button(key, "spam", "SpamBot check")],
+        [account_button(key, "emailtemp", "Change LOGIN mail (temp mail)")],  # v2.64 one-tap login-email change
         [account_button(key, "alerts", "Security alerts"), account_button(key, "devices", "Other devices")],
         [account_button(key, "devreset", "End other devices")],
         [account_button(key, "guard", "Protection lock"), account_button(key, "fetchotp", "Fetch latest OTP")],

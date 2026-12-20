@@ -98,6 +98,9 @@ DEFAULTS: dict[str, Any] = {
     "protection_state": {},
     "email_info": {},
     "login_email_change": {},
+    # v2.64: the disposable mailbox used for the one-tap login-email change
+    # (sealed credentials and the masked address only).
+    "login_email_tempbox": {},
     "universal_password": "",
     "password_action": "",
     # v2.51 (owner request): when ON, every time the reset flow ends with 2FA

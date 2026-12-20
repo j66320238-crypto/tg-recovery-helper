@@ -85,6 +85,11 @@ class EmailAdapter:
         self.confirmed.append((code, email))
         if self.verify_error:
             raise self.verify_error
+        if self.receipt.confirmed is True:
+            # v2.64: Telegram applies the change, so the status read-back that
+            # follows shows the new address (same first letter and domain).
+            local, domain = email.split("@")
+            self.info_result = PasswordInfo(True, True, "", 0, local[:1] + "***@" + domain, True, False)
         return self.receipt
 
 
@@ -624,7 +629,7 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NOT the 2FA recovery email", bot.HELP)
         self.assertIn("/email", bot.HELP)
         self.assertLessEqual(len(bot.HELP), 3596)  # Must fit one guided English screen (reply cap 3600).
-        self.assertIn(bot.VERSION, ("2.43", "2.44", "2.45", "2.47", "2.48", "2.49", "2.50", "2.51", "2.52", "2.53", "2.54", "2.55", "2.56", "2.56.1", "2.56.2", "2.57", "2.58", "2.59", "2.60", "2.61", "2.62", "2.63"))
+        self.assertIn(bot.VERSION, ("2.43", "2.44", "2.45", "2.47", "2.48", "2.49", "2.50", "2.51", "2.52", "2.53", "2.54", "2.55", "2.56", "2.56.1", "2.56.2", "2.57", "2.58", "2.59", "2.60", "2.61", "2.62", "2.63", "2.64"))
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -657,6 +662,25 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(type(request.verification).__name__, "EmailVerificationCode")
         self.assertEqual(request.verification.code, CODE)
         self.assertTrue(receipt.confirmed)
+
+    async def test_login_change_answer_email_verified_login_is_accepted(self):
+        """v2.64: Telegram answers a LOGIN-email change with emailVerifiedLogin
+        (email + the login code it sends there); that is a confirmation."""
+        from pyrogram import raw
+        from telethon.tl import types
+        tele = TelethonAdapter()
+        tele.client = AsyncMock(return_value=types.account.EmailVerifiedLogin(email=PRIVATE_EMAIL, sent_code=None))
+        self.assertTrue((await tele.confirm_login_email_code(CODE, PRIVATE_EMAIL)).confirmed)
+        pyro = PyrogramAdapter()
+        pyro.client = NS(invoke=AsyncMock(return_value=raw.types.account.EmailVerifiedLogin(email=PRIVATE_EMAIL, sent_code=None)))
+        self.assertTrue((await pyro.confirm_login_email_code(CODE, PRIVATE_EMAIL)).confirmed)
+        for adapter, wrong in ((tele, NS(email=PRIVATE_EMAIL, sent_code=None)), (pyro, NS(email=PRIVATE_EMAIL, sent_code=None))):
+            if isinstance(adapter, TelethonAdapter):
+                adapter.client = AsyncMock(return_value=wrong)
+            else:
+                adapter.client = NS(invoke=AsyncMock(return_value=wrong))
+            with self.assertRaisesRegex(SafeError, "expected login-email confirmation"):
+                await adapter.confirm_login_email_code(CODE, PRIVATE_EMAIL)
 
     async def test_pyrogram_send_and_verify_use_login_change_purpose_only(self):
         from pyrogram import raw
