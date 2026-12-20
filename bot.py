@@ -43,16 +43,36 @@ from host_switch import (current_host_key, current_host_label, load_hosts, perfo
                          save_hosts, switch_screen, sync_standby)
 from sessions import MAX_SESSION_BYTES, account_identity, client_is_up, phone_digits, public_error
 from storage import ProcessLock, SafeError, Store, private_mode, write_stats
-from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, USAGE as BOOST_USAGE, BoostResult,
-                        boost_account, format_report, parse_target)
+from chat_boost import USAGE as BOOST_USAGE, parse_target
 from otp_fetch import age_text, fetch_latest_otp
 from add_id import AddIdService, AddIdStopped
 from device_reset import DeviceResetService, confirm_screen
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.61"
+VERSION = "2.62"
+AUDIT_TIMEOUT = 120            # v2.62: one account's reset check, including the wait for its own lock
+RESET_MONITOR_MIN = 3600       # v2.62: never poll faster than hourly
+RESET_MONITOR_MAX = 21600      # v2.62: never wait longer than six hours between two passes
+RESET_MONITOR_STALE = 43200    # v2.62: the hourly scheduler warns when no pass completed for 12 h
 SHUTDOWN_MARKER = ".shutdown_requested"
 STANDBY_MARKER = ".host_standby"
+
+
+def reset_monitor_delay(config: dict) -> int:
+    """v2.62: seconds until the next reset-monitor pass.
+
+    The configured interval, kept between one hour and reset_monitor_max_seconds
+    (six hours by default). A reset cancelled outside the bot is therefore
+    reported well within 24 hours, with room for a failed check to be retried."""
+    def _int(value, fallback):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return fallback
+    wanted = _int(config.get("daily_audit_seconds", 86400), 86400)
+    cap = _int(config.get("reset_monitor_max_seconds", RESET_MONITOR_MAX), RESET_MONITOR_MAX)
+    cap = max(RESET_MONITOR_MIN, min(cap, RESET_MONITOR_MAX))
+    return max(RESET_MONITOR_MIN, min(wanted, cap))
 
 
 def shutdown_requested(root: Path | None = None) -> bool:
@@ -277,6 +297,7 @@ class Runtime:
         while True:
             try:
                 await self.registry.tick_all()
+                self.reset_monitor_watchdog()
                 await self.flush(app)
             except asyncio.CancelledError:
                 raise
@@ -379,22 +400,54 @@ class Runtime:
         return int(newest)
 
     async def daily_audit_all(self, app: Application):
-        """One passive real-time pass over every waiting job; notices flush after."""
+        """One passive real-time pass over every waiting job; notices flush after.
+
+        v2.62: every account has its own deadline, so one account that cannot
+        be read (busy or dead session) no longer holds up the accounts behind
+        it. The pass records when it ran, and an account it could not check is
+        reported to the owner once a day instead of staying silent."""
+        waiting = checked = failed = 0
         for key in self.registry.keys():
+            account = None
+            counted = False
             try:
                 account = self.registry.get(key)
                 data = account.store.reload()
                 if data.get("reset_status") != "waiting":
                     continue
-                _kind, _text = await account.engine.audit()
+                waiting += 1
+                counted = True
+                await asyncio.wait_for(account.engine.audit(), AUDIT_TIMEOUT)
+                checked += 1
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                log.warning("Daily audit skipped one account (%s)", type(error).__name__)
-        await self.flush(app)
+                log.warning("Reset monitor could not check one account (%s)", type(error).__name__)
+                if not counted:
+                    continue  # not a waiting job: nothing to report
+                failed += 1
+                try:
+                    account.engine.audit_failed(type(error).__name__)
+                except Exception as failure:
+                    log.warning("Reset-check failure could not be recorded (%s)", type(failure).__name__)
+        try:
+            self.store.update(reset_monitor={"last_pass_at": int(time.time()), "waiting": waiting,
+                                             "checked": checked, "failed": failed})
+        except Exception as error:
+            log.warning("Reset monitor state could not be saved (%s)", type(error).__name__)
+        try:
+            await asyncio.wait_for(self.flush(app), 180)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.warning("Reset monitor notices stay queued (%s)", type(error).__name__)
+        if waiting:
+            log.info("Reset monitor pass finished: %s waiting, %s checked, %s not checked",
+                     waiting, checked, failed)
 
     async def audit_worker(self, app: Application):
-        """Every waiting reset is checked against Telegram once a day."""
+        """Every waiting reset is checked against Telegram several times a day
+        (v2.62: at most six hours apart, the first pass five minutes after start)."""
         try:
             await asyncio.sleep(300)  # First audit shortly after startup.
         except asyncio.CancelledError:
@@ -410,8 +463,49 @@ class Runtime:
             else:
                 # v2.45i: reload() sat outside the guard - one disk error ended
                 # the daily reset audit for the rest of the process life.
-                delay = max(3600, int(self.store.reload().get("daily_audit_seconds", 86400)))
+                # v2.62: at most reset_monitor_max_seconds (six hours), so a
+                # reset cancelled outside the bot is reported well within 24 h.
+                delay = reset_monitor_delay(self.store.reload())
             await asyncio.sleep(delay)
+
+    def reset_monitor_watchdog(self) -> None:
+        """v2.62: the hourly scheduler checks that the reset monitor still runs.
+
+        A monitor pass stuck on one account would leave every waiting reset
+        unchecked in silence. This only warns (log line and one notice a day);
+        it never changes a job and never contacts Telegram."""
+        try:
+            config = self.store.reload()
+            waiting = False
+            for key in self.registry.keys():
+                try:
+                    if self.registry.get(key).store.reload().get("reset_status") == "waiting":
+                        waiting = True
+                        break
+                except Exception:
+                    continue
+            if not waiting:
+                return
+            state = config.get("reset_monitor")
+            state = state if isinstance(state, dict) else {}
+            recorded = int(state.get("last_pass_at") or 0)
+            last = recorded or int(self.started_at)
+            now = int(time.time())
+            if now - last <= RESET_MONITOR_STALE:
+                return
+            if now - int(config.get("reset_monitor_warned_at") or 0) < 86400:
+                return
+            self.store.update(reset_monitor_warned_at=now)
+            log.warning("Reset monitor has not completed a pass for %s s while a reset is waiting", now - last)
+            since = (time.strftime("%d %b %Y, %H:%M UTC", time.gmtime(recorded)) if recorded
+                     else "this bot started")
+            self.store.queue(
+                "RESET MONITOR CHECK\n\n"
+                "A password reset is waiting, but the bot's automatic reset check has not completed since "
+                + since + ". The bot is running and no job was changed. Open the waiting account and press "
+                "Refresh to read Telegram now.")
+        except Exception as error:
+            log.warning("Reset monitor watchdog skipped (%s)", type(error).__name__)
 
     async def probe_time_offset(self):
         """v2.43: compare THIS host's clock with Telegram's own server time.
@@ -587,7 +681,7 @@ HELP = (
     "COMMANDS\n"
     "/protection, /lock, /unlock, /autolock, /alerts, /otpfwd, /email, /myids (also /accounts), /timer, /resetpassword (also /reset), "
     "/addaccount, /addid, /session, /verify, /status, /check, /cancel, /setpassword, /universal, /autopass, /fetchotp, /removeid, /removesession, "
-    "/spamcheck, /backup, /diag (health), /shutdown (stop), /boost <link> [move] (boost, then leave).\n"
+    "/spamcheck, /backup, /diag (health), /shutdown (stop), /boost <link> [free] (boost + move, then leave).\n"
     "Commands affect only the displayed account; switching never stops other timers. Re-uploading an account with an active job "
     "keeps its session and timer.\n\n"
     "AUTO-BACKUPS\n"
@@ -1835,15 +1929,19 @@ async def spamcheck_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @durable_handler
 async def boost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """v2.50: owner-only. Every Premium account joins ONE chat, boosts it with
-    its free slots and leaves again. `move` also shifts slots still assigned
-    to another chat. Nothing else on any account is touched."""
+    """v2.50: owner-only. Every Premium account joins ONE chat, boosts it and
+    leaves again. v2.62 (owner request): slots that are still assigned to
+    another chat are MOVED too; the word `free` keeps the old free-slots-only
+    run. The run happens beside the workers (each account under its own lock)
+    and its report arrives when it finishes. Nothing else on any account is
+    touched."""
     if not await allowed(update, context):
         return
     rt = runtime_of(context)
     args = [a for a in (context.args or []) if a]
-    move = any(a.lower() == "move" for a in args)
-    targets = [a for a in args if a.lower() != "move"]
+    words = {a.lower() for a in args}
+    move = not (words & {"free", "nomove", "no-move"})
+    targets = [a for a in args if a.lower() not in {"move", "free", "nomove", "no-move"}]
     if len(targets) != 1:
         await reply(update, context, BOOST_USAGE, show_active=False)
         return
@@ -1852,21 +1950,9 @@ async def boost_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except SafeError as error:
         await reply(update, context, str(error), show_active=False)
         return
-    shown = "@" + target[1] if target[0] == "username" else "the invite link"
-    await reply(update, context, f"Boosting {shown} with every Premium account (move: {'ON' if move else 'off'}). "
-                "Each account joins, boosts and leaves; this can take a minute.", show_active=False)
-    results = []
-    for key in rt.registry.keys():
-        label = key
-        try:
-            account = rt.registry.get(key)
-            label = str(account.store.reload().get("label") or key)
-            results.append(await asyncio.wait_for(boost_account(account, target, move=move), ACCOUNT_TIMEOUT))
-        except Exception as error:
-            # One bad profile never stops the others; only the class name is shown.
-            results.append(BoostResult(label=label, status="error", detail=type(error).__name__))
-        await asyncio.sleep(PACING_SECONDS)
-    await reply(update, context, format_report(target, results, move=move), show_active=False)
+    from owner_ops import start_boost_job
+    _started, message = start_boost_job(rt, target, move=move, app=getattr(context, "application", None))
+    await reply(update, context, message, show_active=False)
 
 
 async def _cb_home(update, context, rt):

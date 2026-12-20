@@ -212,6 +212,34 @@ def _safe_word(value) -> str:
     return text if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", text) else ""
 
 
+def _safe_int(value) -> int:
+    """v2.62: a saved timestamp as an int; 0 for anything else."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_events(value) -> list:
+    """v2.62: the saved reset history as timestamps and fixed event names only."""
+    out = []
+    for item in (value if isinstance(value, list) else [])[-30:]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("event") or "")
+        if not re.fullmatch(r"[a-z_]{1,40}", name):
+            continue
+        try:
+            row = {"at": int(item.get("at") or 0), "event": name}
+            until = int(item.get("until") or 0)
+        except (TypeError, ValueError):
+            continue
+        if until:
+            row["until"] = until
+        out.append(row)
+    return out
+
+
 def _task_health(root: Path) -> dict:
     # Background-task restart counters written by supervisor.py (class names
     # only, never values). PRIVATE /api/status only.
@@ -497,6 +525,13 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
         # v2.52: two booleans for the private status check - never the password itself.
         payload["autopass"] = bool(ctrl.get("auto_universal_when_2fa_off", True))
         payload["universal_saved"] = str(ctrl.get("universal_password") or "").startswith("fernet:")
+        # v2.62: when the reset monitor last completed a pass, and what it saw.
+        monitor = ctrl.get("reset_monitor") if isinstance(ctrl.get("reset_monitor"), dict) else {}
+        try:
+            payload["reset_monitor"] = {name: int(monitor.get(name) or 0)
+                                        for name in ("last_pass_at", "waiting", "checked", "failed")}
+        except (TypeError, ValueError):
+            payload["reset_monitor"] = {}
         # v2.53: one-shot bot-session logouts (state words only, no identifiers).
         logouts = ctrl.get("bot_session_logouts") or {}
         if isinstance(logouts, dict):
@@ -564,6 +599,14 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "reset_retry_at": (int(d.get("retry_at") or 0)
                                    if str(d.get("wait_kind") or "") == "cooldown" else 0),
                 "reset_error": str(d.get("last_error_code") or ""),
+                # v2.62: when the reset was started, whether the monitor already
+                # saw it cancelled outside the bot, when Telegram was last read
+                # for it, and the short reset history (timestamps and names only).
+                "reset_started_at": _safe_int(d.get("reset_started_at")),
+                "cancel_detected_for": _safe_int(d.get("cancel_detected_for")),
+                "last_audit_at": _safe_int(d.get("last_audit_at")),
+                "last_audit_error": _safe_word(d.get("last_audit_error")),
+                "reset_events": _safe_events(d.get("reset_events")),
                 # v2.52: the controlled apply-state word only (applied, not_started, ...).
                 "password_apply": (str(d.get("password_apply_status") or "")
                                    if re.fullmatch(r"[a-z_]{1,32}", str(d.get("password_apply_status") or "")) else ""),

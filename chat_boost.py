@@ -8,9 +8,10 @@ leaves again. With the owner's explicit word (`leave_members`) an account
 that was already a member may leave too.
 
 Safety rules (these are the owner's live recovery sessions):
-  * Only FREE boost slots are used. With the owner's explicit `move` word,
-    slots that are still assigned to another chat are moved as well; Telegram's
-    own cooldown decides whether that is allowed right now.
+  * Free boost slots are always used. Since v2.62 the owner's `/boost <link>`
+    also MOVES slots that are still assigned to another chat (the word `free`
+    keeps a free-slots-only run); Telegram's own cooldown decides whether a
+    move is allowed right now.
   * An account that was already a member of the target is never made to leave.
   * No message is read, sent or deleted, no other chat is touched, the session
     is never logged out and the protection lock is not changed.
@@ -36,9 +37,10 @@ PACING_SECONDS = 4      # pause between two accounts: no burst from one IP
 ACCOUNT_TIMEOUT = 240   # hard cap for one account (join + boost + leave)
 MAX_FLOOD_WAIT = 120    # a longer wait is reported instead of slept
 USAGE = (
-    "Usage: /boost <link or @username> [move]\n\n"
-    "Every Premium account joins the chat, boosts it with its free boost slots and leaves again. "
-    "Add the word `move` to also move slots that are still assigned to another chat."
+    "Usage: /boost <link or @username> [free]\n\n"
+    "Every Premium account joins the chat, boosts it with ALL of its boost slots and leaves again; "
+    "slots that are still assigned to another chat are moved too (Telegram's own cooldown decides). "
+    "Add the word `free` to use only the free slots."
 )
 
 
@@ -373,9 +375,11 @@ async def boost_account(account, target, *, move: bool = False, survey: bool = F
         elif res.joined is False and res.premium and res.status in ("applied", "nothing-applied"):
             res.left = "stayed"
     if survey:
-        log.info("Boost survey finished for one account: %s", res.status)
+        log.info("Boost survey finished for %s: %s%s", res.label, res.status,
+                 (" (" + res.detail + ")") if res.detail else "")
     else:
-        log.info("Boost run finished for one account: %s (%s applied)", res.status, res.applied)
+        log.info("Boost run finished for %s: %s (%s applied)%s", res.label, res.status, res.applied,
+                 (" (" + res.detail + ")") if res.detail else "")
     return res
 
 
@@ -469,7 +473,7 @@ def format_report(target, results, *, move: bool) -> str:
     total = sum(max(0, res.applied) for res in results)
     lines += ["", f"Total boosts applied: {total}"]
     if not move and any(res.slots_elsewhere and not res.applied for res in results):
-        lines.append("Tip: send the same command with `move` to shift slots that are still on another chat.")
+        lines.append("Tip: send the same command without `free` to shift slots that are still on another chat.")
     if any(res.left == "no" for res in results):
         lines.append("Note: an account marked STILL A MEMBER did not leave; open the chat and leave by hand.")
     return "\n".join(lines)

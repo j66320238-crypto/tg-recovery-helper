@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -18,6 +19,14 @@ log = logging.getLogger(__name__)
 
 
 IST = timezone(timedelta(hours=5, minutes=30))
+EVENTS_MAX = 30  # v2.62: the saved reset history keeps the newest events only
+
+
+def _event(name: str, at: int, until: int = 0) -> dict:
+    item = {"at": int(at), "event": str(name)[:40]}
+    if until:
+        item["until"] = int(until)
+    return item
 
 
 def when(value: int) -> str:
@@ -45,6 +54,20 @@ class RecoveryEngine:
 
     def now(self) -> int:
         return int(self.clock())
+
+    def _key(self) -> str:
+        """v2.62: this profile's key (its folder name) for the log line; "" when
+        the store is not an account profile."""
+        name = str(getattr(self.store.root, "name", "") or "")
+        return name if re.fullmatch(r"[a-f0-9]{12}", name) else ""
+
+    def _record(self, event: str, until: int = 0) -> None:
+        """v2.62: append one reset event (timestamp and fixed name only), so
+        "which reset was cancelled, and when" survives a restart."""
+        data = self.store.reload()
+        events = [item for item in (data.get("reset_events") or []) if isinstance(item, dict)]
+        events.append(_event(event, self.now(), until))
+        self.store.update(reset_events=events[-EVENTS_MAX:])
 
     def _auto_universal(self) -> str:
         """v2.51: the encrypted universal password when the owner's switch is ON.
@@ -113,7 +136,8 @@ class RecoveryEngine:
                 next_attempt_at=0, password_apply_status="pending", last_error_code="",
                 password_action="set" if set_only else "reset",
             )
-            log.info("Owner confirmed a recovery operation")
+            log.info("Owner confirmed a recovery operation for %s", self._key() or "the selected profile")
+            self._record("owner_confirmed")
             try:
                 if not info.has_password:
                     self.store.update(phase="old_removed", password_apply_status="pending")
@@ -129,9 +153,10 @@ class RecoveryEngine:
                 self._defer(error)
                 raise SafeError(public_error(error)) from None
 
-    def _waiting(self, date: int, existing: bool = False):
+    def _waiting(self, date: int, existing: bool = False, event: str = ""):
         if date <= 0:
             raise SafeError("Telegram returned an invalid deadline. No deadline was guessed locally.")
+        self._record(event or ("attached" if existing else "reset_requested"), until=date)
         self.store.update(
             reset_status="waiting", phase="waiting", wait_kind="reset",
             reset_started_at=self.store.data["reset_started_at"] or self.now(),
@@ -154,6 +179,7 @@ class RecoveryEngine:
             reset_started_at=0, retry_at=0, next_attempt_at=0,
             password_apply_status="not_started", last_error_code="",
         )
+        self._record("password_removed")
         self._notice(
             account_identity(self.store.reload()) + "\n\n"
             "PASSWORD REMOVED: Telegram confirmed the 2FA password reset. "
@@ -227,6 +253,7 @@ class RecoveryEngine:
                 reset_status="done", phase="done", password_apply_status="enabled_unconfirmed",
                 pending_new_password="", pending_hint="", next_attempt_at=0, last_error_code="",
             )
+            self._record("password_already_on")
             self._notice(
                 account_identity(self.store.reload()) + "\n\n"
                 "2FA is ON. This may be a successful password update from before a restart, "
@@ -306,7 +333,9 @@ class RecoveryEngine:
         title = "PASSWORD SET DONE" if data.get("password_action") == "set" else "PASSWORD RESET DONE"
         source = (" Applied: your saved UNIVERSAL password (auto-apply is ON; /autopass off keeps a job's own password)."
                   if universal else "")
-        log.info("New 2FA password confirmed by Telegram; encrypted pending value cleared")
+        self._record("password_applied")
+        log.info("New 2FA password confirmed by Telegram for %s; encrypted pending value cleared",
+                 self._key() or "the selected profile")
         self._notice(
             "PIN\n" + title + "\n" + account_identity(data) + "\n\n"
             "Telegram confirmed the new 2FA password is ON." + source + logged_out + " "
@@ -348,7 +377,7 @@ class RecoveryEngine:
             lines = []
             if info.pending_reset_date:
                 if int(info.pending_reset_date) != int(data.get("reset_until_date") or 0):
-                    self._waiting(int(info.pending_reset_date), existing=True)
+                    self._waiting(int(info.pending_reset_date), existing=True, event="deadline_changed")
                     kind = "changed"
                     lines.append("Telegram's deadline CHANGED to " + when(info.pending_reset_date)
                                  + " (saved state updated). Remaining: "
@@ -371,11 +400,13 @@ class RecoveryEngine:
                 kind = "cancelled"
                 if int(data.get("cancel_detected_for") or 0) != deadline:
                     self.store.update(cancel_detected_for=deadline)
+                    self._record("cancelled_outside", until=deadline)
                     self._notice(
                         "RESET WAS STOPPED (daily monitor)\n" + account_identity(self.store.reload()) + "\n\n"
                         "Telegram reports NO active reset while 2FA is still ON: someone cancelled it outside this bot. "
-                        "The saved job remains; at its saved deadline the hourly check starts a new official request "
-                        "unless you /cancel first. No waiting period is skipped. No password is included. "
+                        "The saved job stays only until its saved deadline (" + when(deadline) + "); the bot then closes it "
+                        "and will NOT request the reset again. To clear it now use /cancel; to start again, confirm a new "
+                        "reset yourself. No waiting period is skipped. No password is included. "
                         "This bot session was not logged out.")
                 lines.append("Reset request NOT found at Telegram (2FA still ON) — it was cancelled outside "
                              "this bot. The owner has been informed.")
@@ -383,7 +414,29 @@ class RecoveryEngine:
                 kind = "ok"
                 lines.append("A confirmed operation is being reconciled with Telegram; no deadline is guessed.")
             lines.append("2FA password: " + ("ON" if info.has_password else "OFF") + ".")
+            self.store.update(last_audit_at=now, last_audit_error="")
             return (kind, "\n".join(lines))
+
+    def audit_failed(self, code: str) -> None:
+        """v2.62: the monitor could not read Telegram for this waiting job.
+
+        The saved job and its deadline are untouched. The owner is told at
+        most once a day, so a check that cannot run is never mistaken for
+        "everything is fine"."""
+        now = self.now()
+        data = self.store.reload()
+        if data.get("reset_status") != "waiting":
+            return
+        self.store.update(last_audit_error=str(code)[:80])
+        if now - int(data.get("audit_fail_notified_at") or 0) < 86400:
+            return
+        self.store.update(audit_fail_notified_at=now)
+        self._notice(
+            "RESET CHECK FAILED\n" + account_identity(self.store.reload()) + "\n\n"
+            "The bot could not check this account's pending password reset against Telegram (" + str(code)[:80] + "). "
+            "The saved job and its deadline are unchanged; nothing was requested or cancelled. The bot tries again at "
+            "its next check. If this keeps failing, the session may have been logged out elsewhere and a fresh login "
+            "may be needed.")
 
     async def tick(self, manual: bool = False) -> str:
         """Run on startup, hourly, and on /check. Never execute before server time."""
@@ -418,6 +471,8 @@ class RecoveryEngine:
                     # (v2.30): a cancelled reset is NEVER requested again
                     # automatically — the saved job simply closes and the owner
                     # is informed once. Restarting is always a manual decision.
+                    if int(data.get("cancel_detected_for") or 0) != int(data.get("reset_until_date") or 0):
+                        self._record("cancelled_outside", until=int(data.get("reset_until_date") or 0))
                     self.store.update(
                         reset_status="cancelled", phase="cancelled", wait_kind="",
                         reset_until_date=0, reset_started_at=0, retry_at=0,
@@ -431,6 +486,8 @@ class RecoveryEngine:
                         "This reset will NOT be requested again automatically; start it "
                         "yourself if you want it. No password is included. This bot session was not logged out."
                     )
+                    log.info("Reset job closed for %s: it was cancelled outside this bot",
+                             self._key() or "the selected profile")
                 else:
                     self._notice("Telegram's saved deadline is due. Checking the official reset request now; no waiting period is skipped.")
                     await self._request(adapter)
@@ -460,7 +517,9 @@ class RecoveryEngine:
                     reset_started_at=0, retry_at=0, next_attempt_at=0, wait_kind="",
                     pending_new_password="", pending_hint="", password_apply_status="not_started", last_error_code="",
                 )
-                log.info("Owner cancelled local recovery work; the session is not logged in, so any Telegram reset was NOT declined")
+                self._record("cancelled_by_owner_local_only")
+                log.info("Owner cancelled local recovery work for %s; the session is not logged in, so any Telegram "
+                         "reset was NOT declined", self._key() or "the selected profile")
                 return ("Local job cancelled. IMPORTANT: this session is not logged in, so Telegram's pending password "
                         "reset could NOT be declined" + (f" - Telegram will still finish it around {when(until)}" if until else "")
                         + ". This bot will not manage this account's password any more.")
@@ -478,7 +537,9 @@ class RecoveryEngine:
                 reset_started_at=0, retry_at=0, next_attempt_at=0, wait_kind="",
                 pending_new_password="", pending_hint="", password_apply_status="not_started", last_error_code="",
             )
-            log.info("Owner cancelled local recovery work; any active Telegram reset was declined")
+            self._record("cancelled_by_owner")
+            log.info("Owner cancelled local recovery work for %s; any active Telegram reset was declined",
+                     self._key() or "the selected profile")
             if not info.has_password:
                 if was_active:
                     try:
@@ -516,6 +577,7 @@ class RecoveryEngine:
         finally:
             plaintext = ""  # Best effort only; Python cannot guarantee memory erasure.
         self.store.update(password_apply_status="applied")
+        self._record("universal_password_applied")
         log.info("Auto universal password applied after a cancel that left 2FA OFF")
         self._notice(account_identity(self.store.reload()) + "\n\n"
                      "AUTO UNIVERSAL PASSWORD: 2FA was OFF after the cancel, so your saved universal password is now ON. "

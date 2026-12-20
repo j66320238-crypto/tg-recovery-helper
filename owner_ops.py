@@ -31,6 +31,12 @@ finish (`pending` turns false).
 Telegram's own status line, the current plan and the expiry date of the
 account's boost slots. It runs beside the workers and writes one row per
 profile into this id's record when it finishes (`pending` turns false).
+`reset_report` is read-only and makes NO Telegram request: it reads the saved
+reset state of every profile folder on the disk (the roster first, then
+profiles that were removed from the bot, marked `in_roster: false`) and the
+reset monitor's own record - status words, timestamps, the last four digits of
+the saved number and of the Telegram id, error classes and the short reset
+event history. No session is opened and nothing is changed.
 `try_universal` checks ONE password against the profile's current 2FA password
 (read-only) and saves it as the encrypted universal password only when
 Telegram confirms it. The profile is named by its key or by the last four
@@ -52,6 +58,7 @@ import os
 import re
 import time
 
+from accounts import PROFILE_KEY
 from login_guard import guard_state
 from sessions import call_once, phone_digits
 from storage import SafeError
@@ -67,6 +74,7 @@ _ID = re.compile(r"[A-Za-z0-9_.-]{1,40}\Z")
 _KEY = re.compile(r"(?:main|[a-f0-9]{12})\Z")
 _PASSWORD_MAX = 128
 _TASKS: set = set()  # deferred one-shot jobs (kept referenced so they are never collected)
+_BOOST_TASKS: set = set()  # v2.62: boost runs in progress (owner command or one-shot)
 
 
 def _class(error) -> str:
@@ -365,12 +373,44 @@ def _finish_record(store, op_id: str, kind: str, rows: list) -> None:
     store.update(**{STATE_KEY: record})
 
 
+def _spawn_boost_job(rt, kind: str, target, move: bool, op_id: str, app=None, leave_keys=frozenset()):
+    """Start one deferred boost job. The task is tracked in _BOOST_TASKS until
+    it has really finished (also when it is cancelled before its first step),
+    so a second run can never overlap the first one."""
+    task = asyncio.create_task(_boost_job(rt, kind, target, move, op_id, app, leave_keys))
+    _BOOST_TASKS.add(task)
+    _TASKS.add(task)
+
+    def _done(finished):
+        _BOOST_TASKS.discard(finished)
+        _TASKS.discard(finished)
+
+    task.add_done_callback(_done)
+    return task
+
+
+def start_boost_job(rt, target, *, move: bool, app=None, leave_keys=frozenset()):
+    """v2.62: the owner-only /boost command. Starts the same deferred job the
+    one-shot uses (each account under its own lock, beside the workers) and
+    returns (started, reply text)."""
+    kind, value = target
+    shown = "@" + value if kind == "username" else "the invite link"
+    if _BOOST_TASKS:
+        return False, ("A boost run is already in progress. Its report arrives when it finishes; "
+                       "wait for it before starting another one.")
+    _spawn_boost_job(rt, "boost_chat", target, move, "", app, leave_keys)
+    return True, ("Boosting " + shown + " with every Premium account (move: " + ("ON" if move else "off") + "). "
+                  "Each account joins, boosts and leaves; the run continues in the background and the "
+                  "report arrives when it finishes.")
+
+
 async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None,
                      leave_keys=frozenset()) -> None:
     """v2.59 deferred job: survey (read-only) or boost ONE chat, account by account.
 
     It runs beside the workers, so no account's forwarding stops for the whole
-    run; each account waits only while its own turn lasts."""
+    run; each account waits only while its own turn lasts. With an empty
+    `op_id` (the /boost command) nothing is written to the one-shot record."""
     from chat_boost import (ACCOUNT_TIMEOUT, PACING_SECONDS, BoostResult, boost_account, format_report,
                             result_dict, survey_dict)
     survey = kind == "boost_survey"
@@ -399,11 +439,13 @@ async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None,
             await asyncio.sleep(2 if survey else PACING_SECONDS)
         if not survey:
             rt.store.queue(format_report(target, results, move=move))
-        try:
-            _finish_record(rt.store, op_id, kind, rows)
-        except Exception as error:
-            log.warning("One-shot %s result could not be recorded (%s)", kind, type(error).__name__)
-        log.info("One-shot %s finished for %s account(s)", kind, len(rows))
+        if op_id:
+            try:
+                _finish_record(rt.store, op_id, kind, rows)
+            except Exception as error:
+                log.warning("One-shot %s result could not be recorded (%s)", kind, type(error).__name__)
+        name = ("One-shot " + kind) if op_id else "Boost run"
+        log.info("%s finished for %s account(s)", name, len(rows))
         if not survey and app is not None:
             try:
                 await rt.flush(app)
@@ -412,7 +454,96 @@ async def _boost_job(rt, kind: str, target, move: bool, op_id: str, app=None,
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        log.warning("One-shot %s stopped (%s)", kind, type(error).__name__)
+        log.warning("%s stopped (%s)", ("One-shot " + kind) if op_id else "Boost run", type(error).__name__)
+
+
+def _int0(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reset_row(key: str, data: dict, in_roster: bool) -> dict:
+    """One profile's saved reset state as plain data (no session, no password)."""
+    events = []
+    for item in (data.get("reset_events") or [])[-30:]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("event") or "")
+        if not re.fullmatch(r"[a-z_]{1,40}", name):
+            continue
+        row = {"at": _int0(item.get("at")), "event": name}
+        if _int0(item.get("until")):
+            row["until"] = _int0(item.get("until"))
+        events.append(row)
+    user_id = _int0(data.get("account_user_id") or data.get("detected_user_id"))
+    return {
+        "key": key, "in_roster": in_roster,
+        "label": " ".join(str(data.get("label") or "").split())[:60],
+        "phone_tail": phone_digits(str(data.get("owner_phone") or data.get("detected_phone") or ""))[-4:],
+        "user_id_tail": str(user_id)[-4:] if user_id else "",
+        "registered": bool(data.get("registered")),
+        "session": bool(data.get("session_name")),
+        "reset_status": str(data.get("reset_status") or "")[:24],
+        "phase": str(data.get("phase") or "")[:24],
+        "wait_kind": str(data.get("wait_kind") or "")[:24],
+        "reset_started_at": _int0(data.get("reset_started_at")),
+        "reset_until_date": _int0(data.get("reset_until_date")),
+        "retry_at": _int0(data.get("retry_at")),
+        "next_attempt_at": _int0(data.get("next_attempt_at")),
+        "password_apply": str(data.get("password_apply_status") or "")[:32],
+        "has_pending_password": bool(data.get("pending_new_password")),
+        "last_error_code": str(data.get("last_error_code") or "")[:80],
+        "cancel_detected_for": _int0(data.get("cancel_detected_for")),
+        "last_audit_at": _int0(data.get("last_audit_at")),
+        "last_audit_error": str(data.get("last_audit_error") or "")[:80],
+        "events": events,
+    }
+
+
+async def _reset_report(rt) -> dict:
+    """v2.62 read-only (no Telegram request at all): the saved reset state of
+    every profile folder on the disk - the roster first, then profiles that
+    were removed from the bot (`in_roster` false) - and the reset monitor's own
+    record. Only config.json is read; no session is opened."""
+    folder = rt.registry.folder
+    roster = list(rt.registry.keys())
+    rows, seen = [], set()
+    for key in roster:
+        seen.add(key)
+        cfg = folder / key / "config.json"
+        if cfg.is_symlink() or not cfg.is_file():
+            rows.append({"key": key, "in_roster": True, "error": "Unreadable"})
+            continue
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            rows.append(_reset_row(key, data if isinstance(data, dict) else {}, True))
+        except (OSError, ValueError):
+            rows.append({"key": key, "in_roster": True, "error": "Unreadable"})
+    try:
+        extra = sorted(path.name for path in folder.iterdir()
+                       if path.is_dir() and not path.is_symlink() and path.name not in seen
+                       and PROFILE_KEY.fullmatch(path.name))
+    except OSError:
+        extra = []
+    for key in extra:
+        cfg = folder / key / "config.json"
+        if cfg.is_symlink() or not cfg.is_file():
+            continue
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            rows.append(_reset_row(key, data if isinstance(data, dict) else {}, False))
+        except (OSError, ValueError):
+            rows.append({"key": key, "in_roster": False, "error": "Unreadable"})
+    config = rt.store.reload()
+    monitor = config.get("reset_monitor") if isinstance(config.get("reset_monitor"), dict) else {}
+    return {"op": "reset_report", "ok": True, "accounts": rows,
+            "monitor": {"last_pass_at": _int0(monitor.get("last_pass_at")),
+                        "waiting": _int0(monitor.get("waiting")),
+                        "checked": _int0(monitor.get("checked")),
+                        "failed": _int0(monitor.get("failed"))},
+            "monitor_max_seconds": _int0(config.get("reset_monitor_max_seconds"))}
 
 
 def _premium_summary(rows: list) -> str:
@@ -571,6 +702,8 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _clear_service_chat(rt, str(op.get("key") or "")))
         elif kind == "premium_info":
             results.append(await _premium_info(rt, str(op.get("key") or "")))
+        elif kind == "reset_report":
+            results.append(await _reset_report(rt))
         elif kind == "premium_all":
             deferred.append(("premium_all", None, False, frozenset()))
             results.append({"op": kind, "ok": True, "pending": True, "accounts": len(rt.registry.keys())})
@@ -602,10 +735,9 @@ async def run_one_shot_ops(rt, app=None) -> bool:
     # Deferred jobs start only now, so the pending record already exists when they finish.
     for kind, target, move, leave_keys in deferred:
         if kind == "premium_all":
-            job = _premium_all_job(rt, op_id, app)
+            task = asyncio.create_task(_premium_all_job(rt, op_id, app))
+            _TASKS.add(task)
+            task.add_done_callback(_TASKS.discard)
         else:
-            job = _boost_job(rt, kind, target, move, op_id, app, leave_keys)
-        task = asyncio.create_task(job)
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
+            _spawn_boost_job(rt, kind, target, move, op_id, app, leave_keys)
     return True

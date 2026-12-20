@@ -113,6 +113,19 @@ DEFAULTS: dict[str, Any] = {
     # 2FA unexpectedly OFF) and the owner is informed.
     "daily_audit_seconds": 86400,
     "cancel_detected_for": 0,
+    # v2.62: the reset monitor never waits longer than this between two passes
+    # (six hours), so a reset cancelled outside the bot is reported well within
+    # 24 hours. The controller keeps the last pass in "reset_monitor"; every
+    # account keeps when Telegram was last read for it, the last failure CLASS,
+    # when the owner was last told about a failure, and a short history of
+    # reset events (timestamps and fixed names only).
+    "reset_monitor_max_seconds": 21600,
+    "reset_monitor": {},
+    "reset_monitor_warned_at": 0,
+    "last_audit_at": 0,
+    "last_audit_error": "",
+    "audit_fail_notified_at": 0,
+    "reset_events": [],
     # OTP handling defaults (both ON per owner request, 2026-11-29):
     # forwarded OTP copies are deleted from the target chat after a few
     # seconds, and the owner notification includes the full message text.

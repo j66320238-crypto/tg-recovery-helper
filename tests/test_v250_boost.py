@@ -3,6 +3,7 @@
 No test touches the network or a real session: every Telegram call is answered
 by FakeClient, which records the requests and keeps a tiny in-memory state.
 """
+import asyncio
 import datetime
 import logging
 import tempfile
@@ -13,9 +14,17 @@ from unittest.mock import AsyncMock, patch
 
 import bot
 import chat_boost
+import owner_ops
 from chat_boost import BoostResult, boost_account, format_report, parse_target
 from storage import SafeError, Store
 from telethon.errors import FloodWaitError, UserNotParticipantError
+
+_REAL_SLEEP = asyncio.sleep
+
+
+async def _fast_sleep(_seconds):
+    """Skip the pacing delay but still yield to the event loop."""
+    await _REAL_SLEEP(0)
 
 TARGET = ("username", "Redactexdx")
 INVITE = ("invite", "1VsKPVziAVlmMDc9")
@@ -311,7 +320,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("not Premium", text)
         self.assertIn("VIBE VILLAIN", text)
         self.assertIn("left ✓", text)
-        self.assertIn("`move`", text)
+        self.assertIn("`free`", text)  # v2.62: the tip names the opt-out word
         self.assertNotIn("STILL A MEMBER", text)
 
     def test_report_without_the_tip_when_move_was_used(self):
@@ -328,6 +337,10 @@ class ReportTests(unittest.TestCase):
 
 
 class BoostCommandTests(unittest.IsolatedAsyncioTestCase):
+    """v2.62: /boost <link> MOVES slots that are still on another chat (the word
+    `free` opts out), runs beside the workers as a deferred job and queues its
+    report as a notice; a second run is refused while one is in progress."""
+
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -342,6 +355,7 @@ class BoostCommandTests(unittest.IsolatedAsyncioTestCase):
                       user_data={}, args=[])
 
     async def asyncTearDown(self):
+        await owner_ops.drain()
         await self.rt.registry.close()
         self.temp.cleanup()
 
@@ -353,10 +367,15 @@ class BoostCommandTests(unittest.IsolatedAsyncioTestCase):
     def shown(self, update):
         return "\n".join(call.args[0] for call in update.effective_message.reply_text.await_args_list)
 
+    def report(self):
+        """The last notice the run delivered to the owner (the flush empties the queue)."""
+        calls = self.ctx.application.bot.send_message.await_args_list
+        return calls[-1].args[1] if calls else ""
+
     async def test_only_the_owner_may_boost(self):
         update = self.message(uid=999)
         self.ctx.args = ["Redactexdx"]
-        with patch.object(bot, "boost_account", new=AsyncMock()) as run:
+        with patch.object(chat_boost, "boost_account", new=AsyncMock()) as run:
             await bot.boost_command(update, self.ctx)
         run.assert_not_awaited()
         self.assertIn("Access denied", self.shown(update))
@@ -364,7 +383,7 @@ class BoostCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_usage_is_shown_without_a_target(self):
         update = self.message()
         self.ctx.args = []
-        with patch.object(bot, "boost_account", new=AsyncMock()) as run:
+        with patch.object(chat_boost, "boost_account", new=AsyncMock()) as run:
             await bot.boost_command(update, self.ctx)
         run.assert_not_awaited()
         self.assertIn("Usage: /boost", self.shown(update))
@@ -372,40 +391,84 @@ class BoostCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_bad_link_is_refused_before_any_account_is_touched(self):
         update = self.message()
         self.ctx.args = ["https://example.com/x"]
-        with patch.object(bot, "boost_account", new=AsyncMock()) as run:
+        with patch.object(chat_boost, "boost_account", new=AsyncMock()) as run:
             await bot.boost_command(update, self.ctx)
         run.assert_not_awaited()
         self.assertIn("Usage: /boost", self.shown(update))
 
-    async def test_every_profile_is_tried_and_the_report_is_sent(self):
+    async def test_the_link_alone_moves_slots_and_the_report_is_queued(self):
         update = self.message()
-        self.ctx.args = ["https://t.me/boost/Redactexdx", "move"]
+        self.ctx.args = ["https://t.me/boost/Redactexdx"]
         rows = [BoostResult("Account 1", "not-premium"),
                 BoostResult("Account 2", "applied", premium=True, slots_total=4, slots_free=4,
                             applied=4, joined=True, left="yes")]
-        with patch.object(bot, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
-                patch.object(bot, "PACING_SECONDS", 0):
+        with patch.object(chat_boost, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
+                patch.object(owner_ops.asyncio, "sleep", new=_fast_sleep):
             await bot.boost_command(update, self.ctx)
+            await owner_ops.drain()
         self.assertEqual(run.await_count, 2)
         self.assertEqual(run.await_args.args[1], TARGET)
-        self.assertIs(run.await_args.kwargs["move"], True)
+        self.assertIs(run.await_args.kwargs["move"], True)  # v2.62: moving is the default
         text = self.shown(update)
         self.assertIn("Boosting @Redactexdx", text)
         self.assertIn("move: ON", text)
-        self.assertIn("Total boosts applied: 4", text)
+        self.assertNotIn("Total boosts applied", text)  # the report is a notice, not the reply
+        notice = self.report()
+        self.assertIn("BOOST REPORT", notice)
+        self.assertIn("move: ON", notice)
+        self.assertIn("Total boosts applied: 4", notice)
+        self.assertNotIn(owner_ops.STATE_KEY, self.store.reload())  # a command writes no one-shot record
+
+    async def test_the_word_free_keeps_a_free_slots_only_run(self):
+        update = self.message()
+        self.ctx.args = ["Redactexdx", "free"]
+        rows = [BoostResult("Account 1", "not-premium"), BoostResult("Account 2", "not-premium")]
+        with patch.object(chat_boost, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
+                patch.object(owner_ops.asyncio, "sleep", new=_fast_sleep):
+            await bot.boost_command(update, self.ctx)
+            await owner_ops.drain()
+        self.assertEqual(run.await_count, 2)
+        self.assertIs(run.await_args.kwargs["move"], False)
+        self.assertIn("move: off", self.shown(update))
+        self.assertIn("move: off", self.report())
 
     async def test_one_failing_profile_does_not_stop_the_others(self):
         update = self.message()
         self.ctx.args = ["Redactexdx"]
         rows = [RuntimeError("boom"), BoostResult("Account 2", "not-premium")]
-        with patch.object(bot, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
-                patch.object(bot, "PACING_SECONDS", 0):
+        with patch.object(chat_boost, "boost_account", new=AsyncMock(side_effect=rows)) as run, \
+                patch.object(owner_ops.asyncio, "sleep", new=_fast_sleep):
             await bot.boost_command(update, self.ctx)
+            await owner_ops.drain()
         self.assertEqual(run.await_count, 2)
-        text = self.shown(update)
-        self.assertIn("RuntimeError", text)
-        self.assertIn("Account 2", text)
-        self.assertNotIn("boom", text)  # Only the class name is ever shown.
+        notice = self.report()
+        self.assertIn("RuntimeError", notice)
+        self.assertIn("Account 2", notice)
+        self.assertNotIn("boom", notice)  # Only the class name is ever shown.
+
+    async def test_a_second_run_is_refused_while_one_is_in_progress(self):
+        gate = asyncio.Event()
+
+        async def _slow(account, target, **kwargs):
+            await gate.wait()
+            return BoostResult("Account 1", "not-premium")
+
+        with patch.object(chat_boost, "boost_account", new=_slow), \
+                patch.object(owner_ops.asyncio, "sleep", new=_fast_sleep):
+            first = self.message()
+            self.ctx.args = ["Redactexdx"]
+            await bot.boost_command(first, self.ctx)
+            self.assertIn("move: ON", self.shown(first))
+            second = self.message()
+            await bot.boost_command(second, self.ctx)
+            self.assertIn("already in progress", self.shown(second))
+            gate.set()
+            await owner_ops.drain()
+            third = self.message()
+            await bot.boost_command(third, self.ctx)  # the finished run no longer blocks a new one
+            self.assertIn("Boosting @Redactexdx", self.shown(third))
+            await owner_ops.drain()
+        self.assertEqual(self.report().count("BOOST REPORT"), 1)
 
 
 if __name__ == "__main__":
