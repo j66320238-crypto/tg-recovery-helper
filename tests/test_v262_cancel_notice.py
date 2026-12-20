@@ -72,7 +72,8 @@ class ResetHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kind, "cancelled")
         self.assertEqual(self.events(), [{"at": 1000, "event": "cancelled_outside", "until": 5000}])
         data = self.account.store.reload()
-        self.assertEqual((data["last_audit_at"], data["last_audit_error"]), (1000, ""))
+        self.assertEqual((data["last_audit_at"], data["last_audit_error"], data["last_audit_kind"]),
+                         (1000, "", "cancelled"))
         notice = data["notices"][-1]
         self.assertIn("RESET WAS STOPPED (daily monitor)", notice)
         self.assertIn("will NOT request the reset again", notice)  # v2.62: the wording matches the rule
@@ -85,7 +86,8 @@ class ResetHistoryTests(unittest.IsolatedAsyncioTestCase):
         kind, _text = await engine.audit()
         self.assertEqual(kind, "ok")
         self.assertEqual(self.events(), [])
-        self.assertEqual(self.account.store.reload()["last_audit_at"], 1000)
+        self.assertEqual((self.account.store.reload()["last_audit_at"], self.account.store.reload()["last_audit_kind"]),
+                         (1000, "ok"))
 
     async def test_a_changed_deadline_is_recorded(self):
         engine = self.engine_with(info(pending=9999))
@@ -141,6 +143,7 @@ class ResetHistoryTests(unittest.IsolatedAsyncioTestCase):
         engine.audit_failed("SafeError")
         data = self.account.store.reload()
         self.assertEqual(data["last_audit_error"], "SafeError")
+        self.assertEqual(data["last_audit_kind"], "failed")  # v2.63: the verdict of the last attempt
         self.assertEqual(data["reset_status"], "waiting")  # the job is never changed
         self.assertEqual(data["reset_until_date"], 5000)
         self.assertEqual(sum(1 for n in data["notices"] if "RESET CHECK FAILED" in n), 1)
@@ -291,6 +294,7 @@ class ResetReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["label"], first["phone_tail"], first["user_id_tail"]), ("Account 24", "8931", "7701"))
         self.assertEqual((first["reset_status"], first["phase"], first["reset_until_date"]), ("waiting", "waiting", 5000))
         self.assertEqual((first["cancel_detected_for"], first["last_audit_at"]), (5000, 1500))
+        self.assertEqual(first["last_audit_kind"], "")
         self.assertEqual(first["events"], [{"at": 1000, "event": "reset_requested", "until": 5000},
                                            {"at": 1500, "event": "cancelled_outside", "until": 5000}])
         self.assertEqual((rows[1]["reset_status"], rows[1]["phone_tail"]), ("cancelled", "4632"))

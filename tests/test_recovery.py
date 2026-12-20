@@ -99,6 +99,15 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SafeError): await self.engine.start(self.secret, "")
         self.assertEqual(self.adapter.reset_calls, 1)
 
+    async def test_a_new_job_starts_without_the_previous_cancel_marker(self):
+        # v2.63: the marker means "this saved job was found cancelled"; a new job starts clean.
+        self.store.update(reset_status="cancelled", phase="cancelled", reset_until_date=0,
+                          reset_started_at=0, cancel_detected_for=1500)
+        await self.start_wait()
+        data = self.store.reload()
+        self.assertEqual((data["reset_status"], data["reset_until_date"]), ("waiting", 2000))
+        self.assertEqual(data["cancel_detected_for"], 0)
+
     async def test_manual_check_before_due_never_calls_reset(self):
         await self.start_wait()
         self.now = 1999

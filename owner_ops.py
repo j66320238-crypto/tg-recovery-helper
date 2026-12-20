@@ -498,6 +498,7 @@ def _reset_row(key: str, data: dict, in_roster: bool) -> dict:
         "cancel_detected_for": _int0(data.get("cancel_detected_for")),
         "last_audit_at": _int0(data.get("last_audit_at")),
         "last_audit_error": str(data.get("last_audit_error") or "")[:80],
+        "last_audit_kind": str(data.get("last_audit_kind") or "")[:12],
         "events": events,
     }
 

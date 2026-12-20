@@ -606,6 +606,8 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "cancel_detected_for": _safe_int(d.get("cancel_detected_for")),
                 "last_audit_at": _safe_int(d.get("last_audit_at")),
                 "last_audit_error": _safe_word(d.get("last_audit_error")),
+                "last_audit_kind": (str(d.get("last_audit_kind") or "")
+                                    if re.fullmatch(r"[a-z]{1,12}", str(d.get("last_audit_kind") or "")) else ""),
                 "reset_events": _safe_events(d.get("reset_events")),
                 # v2.52: the controlled apply-state word only (applied, not_started, ...).
                 "password_apply": (str(d.get("password_apply_status") or "")

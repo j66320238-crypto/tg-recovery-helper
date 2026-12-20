@@ -134,7 +134,7 @@ class RecoveryEngine:
                 reset_status="waiting", phase="requesting", wait_kind="",
                 reset_started_at=0, reset_until_date=0, retry_at=0,
                 next_attempt_at=0, password_apply_status="pending", last_error_code="",
-                password_action="set" if set_only else "reset",
+                cancel_detected_for=0, password_action="set" if set_only else "reset",
             )
             log.info("Owner confirmed a recovery operation for %s", self._key() or "the selected profile")
             self._record("owner_confirmed")
@@ -414,7 +414,7 @@ class RecoveryEngine:
                 kind = "ok"
                 lines.append("A confirmed operation is being reconciled with Telegram; no deadline is guessed.")
             lines.append("2FA password: " + ("ON" if info.has_password else "OFF") + ".")
-            self.store.update(last_audit_at=now, last_audit_error="")
+            self.store.update(last_audit_at=now, last_audit_error="", last_audit_kind=kind)
             return (kind, "\n".join(lines))
 
     def audit_failed(self, code: str) -> None:
@@ -427,7 +427,7 @@ class RecoveryEngine:
         data = self.store.reload()
         if data.get("reset_status") != "waiting":
             return
-        self.store.update(last_audit_error=str(code)[:80])
+        self.store.update(last_audit_error=str(code)[:80], last_audit_kind="failed")
         if now - int(data.get("audit_fail_notified_at") or 0) < 86400:
             return
         self.store.update(audit_fail_notified_at=now)

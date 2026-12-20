@@ -124,6 +124,7 @@ DEFAULTS: dict[str, Any] = {
     "reset_monitor_warned_at": 0,
     "last_audit_at": 0,
     "last_audit_error": "",
+    "last_audit_kind": "",
     "audit_fail_notified_at": 0,
     "reset_events": [],
     # OTP handling defaults (both ON per owner request, 2026-11-29):
