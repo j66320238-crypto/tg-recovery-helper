@@ -150,7 +150,9 @@ class TempMail:
                 raise
             except Exception as error:  # SafeError from the service, or any transport failure
                 refused.append(name + (": " + str(error) if isinstance(error, SafeError) else " unavailable"))
-                log.info("Temporary mailbox provider skipped (%s)", type(error).__name__)
+                # The reason is a fixed service sentence (HTTP status or exception class), never a value.
+                log.info("Temporary mailbox provider skipped (%s): %s", type(error).__name__,
+                         str(error)[:160] if isinstance(error, SafeError) else "unavailable")
         raise SafeError("No temporary mailbox could be created (" + "; ".join(refused)[:300] + "). Nothing was sent to Telegram.")
 
     async def _create_mailtm(self, name: str) -> TempMailbox:

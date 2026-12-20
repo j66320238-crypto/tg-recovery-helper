@@ -399,6 +399,10 @@ class LoginEmailService:
                     state["retry_at"] = int(self.clock()) + 5; self._save(account, state)
                     raise SafeError("Telegram did not accept the emailed code. It was not echoed/saved; check the same mailbox and request.") from None
                 if flood: raise SafeError("Telegram rate-limited verification. Retry time is saved; no code is automatically replayed.") from None
+                label = _rpc_label(error)
+                if label != type(error).__name__:  # Telegram's own code for a refusal it does not name in a class
+                    raise SafeError("Telegram refused the verification (" + label + "). Nothing was changed by this request; "
+                                    "no code is replayed automatically.") from None
                 raise SafeError("Verification outcome is uncertain. Check login-email status in the official app. The bot will not automatically replay the code or claim success.") from None
             finally:
                 code = ""; destination = ""  # Best effort: Python/cloud chats are not secure erasure.

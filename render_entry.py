@@ -596,6 +596,7 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "email_pattern": (pattern if isinstance(pattern, str) and re.fullmatch(r"[a-z0-9*]\*{3}@[a-z0-9*]\*{3}\.[a-z]{2,12}", pattern) else ""),
                 "email_checked_at": (email.get("checked_at") if type(email.get("checked_at")) is int else 0),
                 "email_stage": (change.get("stage") if change.get("stage") in ("idle", "confirm_send", "sending", "send_uncertain", "awaiting_code", "verifying", "verify_uncertain", "completed", "expired", "cancelled", "failed") else ""),
+                "email_change_error": _safe_word(change.get("error")),
                 "email_tempbox": (temp_provider if isinstance(temp_provider, str) and re.fullmatch(r"[a-z0-9.]{1,20}", temp_provider) else ""),
                 "email_tempbox_confirmed_at": (temp_confirmed if type(temp_confirmed) is int else 0),
                 "notices_pending": len(notices),
