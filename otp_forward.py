@@ -35,10 +35,11 @@ def _facts_line(facts: dict) -> str:
         value = facts.get(name, default)
         return value if isinstance(value, int) and not isinstance(value, bool) else default
 
-    words = ["folder=" + str(number("folder", -1)), "unread=" + str(number("unread", 0))]
+    words = ["folder=" + str(number("folder", -1)), "unread=" + str(number("unread", 0)),
+             "mentions=" + str(number("mentions", 0))]
     words += [name + "=" + ("1" if facts.get(name) else "0")
-              for name in ("in_main", "in_archive", "pinned", "muted", "hash_known")]
-    return " ".join(words)[:120]
+              for name in ("in_main", "in_archive", "pinned", "muted", "hash_known", "unread_mark")]
+    return " ".join(words)[:150]
 
 
 async def _io(fn, *args, timeout=IO_TIMEOUT, **kwargs):
@@ -1292,8 +1293,13 @@ class OtpForwarder:
             facts_fn = getattr(adapter, "service_chat_folder_facts", None)
             if callable(facts_fn):
                 facts = await asyncio.wait_for(facts_fn(), RPC_TIMEOUT)
-                return folder_word(facts), _facts_line(facts)
-            return await asyncio.wait_for(adapter.service_chat_archived(), RPC_TIMEOUT), ""
+                return folder_word(facts), _facts_line(facts), facts
+            return await asyncio.wait_for(adapter.service_chat_archived(), RPC_TIMEOUT), "", {}
+
+        async def archive(adapter) -> str:
+            """Ask Telegram to archive the chat; "1" when its answer names the move."""
+            moved = await asyncio.wait_for(adapter.archive_service_chat(), RPC_TIMEOUT)
+            return "0" if moved is False else "1"
 
         try:
             async with account.engine.lock:
@@ -1301,15 +1307,24 @@ class OtpForwarder:
                 me = account.sessions.me
                 if not target or not me or int(getattr(me, "id", 0) or 0) != target:
                     raise SafeError("The session ID does not match this account.")
-                state, detail = await folder(adapter)
+                state, detail, facts = await folder(adapter)
                 action = "none"
                 if state is False:
                     # Back in the main chat list: archive it again (idempotent).
                     if not data.get("service_chat_quieted"):
                         await asyncio.wait_for(adapter.mute_service_chat(), RPC_TIMEOUT)
-                    await asyncio.wait_for(adapter.archive_service_chat(), RPC_TIMEOUT)
+                    applied = await archive(adapter)
                     await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
-                    state, detail = await folder(adapter)
+                    state, detail, facts = await folder(adapter)
+                    read = getattr(adapter, "read_service_chat", None)
+                    if state is False and callable(read) and facts.get("unread"):
+                        # Telegram can accept the request and still not move an
+                        # unread chat: read it once (no body is read) and ask again.
+                        await asyncio.wait_for(read(), RPC_TIMEOUT)
+                        applied = await archive(adapter)
+                        await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
+                        state, detail, facts = await folder(adapter)
+                    detail = (detail + " applied=" + applied)[:160]
                     action = "archived"
                 if state is False and action == "archived":
                     # Telegram accepted the request but still shows the main list:

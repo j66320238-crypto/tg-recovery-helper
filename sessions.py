@@ -67,11 +67,30 @@ def _dialog_facts(facts: dict, row) -> None:
     """v2.66.1: fill the row facts (folder, pinned, unread, muted) from a dialog row."""
     folder = getattr(row, "folder_id", None)
     unread = getattr(row, "unread_count", 0)
+    mentions = getattr(row, "unread_mentions_count", 0)
     facts.update(present=True,
                  folder=folder if isinstance(folder, int) and not isinstance(folder, bool) else -1,
                  pinned=bool(getattr(row, "pinned", False)),
                  unread=unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
+                 mentions=mentions if isinstance(mentions, int) and not isinstance(mentions, bool) else 0,
+                 unread_mark=bool(getattr(row, "unread_mark", False)),
                  muted=_muted(getattr(getattr(row, "notify_settings", None), "mute_until", None)))
+
+
+def folder_change_named(result, user_id: int, folder_id: int) -> bool:
+    """v2.66.2: does an Updates answer carry updateFolderPeers for this peer and folder?
+
+    A folder request Telegram accepts without moving anything answers with no
+    such update; the caller reports that as "not applied"."""
+    for update in (getattr(result, "updates", None) or []):
+        if type(update).__name__ != "UpdateFolderPeers":
+            continue
+        for item in (getattr(update, "folder_peers", None) or []):
+            peer = getattr(item, "peer", None)
+            if (peer is not None and int(getattr(peer, "user_id", 0) or 0) == user_id
+                    and int(getattr(item, "folder_id", -1) or -1) == folder_id):
+                return True
+    return False
 
 
 def _muted(mute_until) -> bool:
@@ -932,18 +951,30 @@ class TelethonAdapter:
         return True
 
     async def archive_service_chat(self) -> bool:
-        """Move the official service chat of THIS account into the archive folder."""
+        """Move the official service chat of THIS account into the archive folder.
+
+        True when Telegram's own answer names the folder change for this peer,
+        False when the request was accepted without it (nothing was moved)."""
         from telethon import functions, types
         peer = await self._service_peer()
-        await call_once(self, self.client, functions.folders.EditPeerFoldersRequest(
+        result = await call_once(self, self.client, functions.folders.EditPeerFoldersRequest(
             folder_peers=[types.InputFolderPeer(peer=peer, folder_id=1)]))
+        return folder_change_named(result, SERVICE_USER_ID, 1)
+
+    async def read_service_chat(self) -> bool:
+        """v2.66.2: mark this account's own service chat as read. No message
+        body is read and nothing is sent to the chat."""
+        from telethon import functions
+        peer = await self._service_peer()
+        await call_once(self, self.client, functions.messages.ReadHistoryRequest(peer=peer, max_id=0))
         return True
 
     async def service_chat_folder_facts(self) -> dict:
         """v2.66: where this account's own service chat sits, with the facts.
 
-        ``present``/``folder``/``pinned``/``unread``/``muted`` come from the
-        account's own dialog row - the folder listing (messages.getDialogs,
+        ``present``/``folder``/``pinned``/``unread``/``mentions``/
+        ``unread_mark``/``muted`` come from the account's own dialog row - the
+        folder listing (messages.getDialogs,
         first 100 rows each) when it shows the chat, otherwise the single-row
         read (messages.getPeerDialogs, no message body); ``in_main`` and
         ``in_archive`` say which listing shows it and stay false when the row
@@ -953,8 +984,9 @@ class TelethonAdapter:
         """
         from telethon import functions, types
         from telethon.tl.types import InputDialogPeer, InputPeerUser
-        facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
-                 "in_main": False, "in_archive": False, "hash_known": False}
+        facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "mentions": 0,
+                 "unread_mark": False, "muted": False, "in_main": False, "in_archive": False,
+                 "hash_known": False}
         try:
             result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
                 peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
@@ -1392,16 +1424,42 @@ class PyrogramAdapter:
                                                        mute_until=2147483647)))
         return True
 
+    async def _service_peer(self):
+        """v2.66.1: the official-service peer with the access hash THIS account
+        knows for it (a dialog-level write addressed by the bare id can be
+        accepted and still change nothing)."""
+        from pyrogram import raw
+        from pyrogram.errors import PeerIdInvalid
+        try:
+            return await self.client.resolve_peer(SERVICE_USER_ID)
+        except (KeyError, ValueError, PeerIdInvalid):
+            return raw.types.InputPeerUser(user_id=SERVICE_USER_ID, access_hash=0)
+
     async def archive_service_chat(self) -> bool:
-        """Move the official service chat of THIS account into the archive folder."""
-        await self.client.archive_chats([SERVICE_USER_ID])
+        """Move the official service chat of THIS account into the archive folder.
+
+        True when Telegram's own answer names the folder change for this peer,
+        False when the request was accepted without it (nothing was moved)."""
+        from pyrogram import raw
+        peer = await self._service_peer()
+        result = await self.client.invoke(raw.functions.folders.EditPeerFolders(
+            folder_peers=[raw.types.InputFolderPeer(peer=peer, folder_id=1)]))
+        return folder_change_named(result, SERVICE_USER_ID, 1)
+
+    async def read_service_chat(self) -> bool:
+        """v2.66.2: mark this account's own service chat as read. No message
+        body is read and nothing is sent to the chat."""
+        from pyrogram import raw
+        peer = await self._service_peer()
+        await self.client.invoke(raw.functions.messages.ReadHistory(peer=peer, max_id=0))
         return True
 
     async def service_chat_folder_facts(self) -> dict:
         """v2.66: where this account's own service chat sits, with the facts.
 
-        ``present``/``folder``/``pinned``/``unread``/``muted`` come from the
-        account's own dialog row - the folder listing (messages.getDialogs,
+        ``present``/``folder``/``pinned``/``unread``/``mentions``/
+        ``unread_mark``/``muted`` come from the account's own dialog row - the
+        folder listing (messages.getDialogs,
         first 100 rows each) when it shows the chat, otherwise the single-row
         read (messages.getPeerDialogs, no message body); ``in_main`` and
         ``in_archive`` say which listing shows it and stay false when the row
@@ -1411,8 +1469,9 @@ class PyrogramAdapter:
         """
         from pyrogram import raw
         from pyrogram.errors import PeerIdInvalid
-        facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
-                 "in_main": False, "in_archive": False, "hash_known": False}
+        facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "mentions": 0,
+                 "unread_mark": False, "muted": False, "in_main": False, "in_archive": False,
+                 "hash_known": False}
         try:
             peer = await self.client.resolve_peer(SERVICE_USER_ID)
         except (KeyError, ValueError, PeerIdInvalid):

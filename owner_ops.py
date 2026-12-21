@@ -66,10 +66,11 @@ in the main chat list. No message is read, forwarded or deleted; no other chat
 and no other account is touched.
 `archive_probe` is read-only: for the profiles named by their exact keys it
 reports where the account's own service (OTP) chat sits right now - the dialog
-row's folder, pinned and unread flags, whether it is muted, whether the chat
-appears in the main or the archive folder listing, and whether this account
-has an access hash for the service user (a yes/no, never the value). No
-message body is read and nothing is changed.
+row's folder, pinned and unread flags (count, mentions, manual "unread" mark),
+whether it is muted, whether the chat appears in the main or the archive
+folder listing, and whether this account has an access hash for the service
+user (a yes/no, never the value). No message body is read and nothing is
+changed.
 `reset_start` starts a password reset for ONE profile named by its exact key
 that is NOT running at Telegram, with `"confirm": true` and the SAVED universal
 password only (no password is ever read from the environment, shown or logged).
@@ -852,6 +853,7 @@ async def _archive_probe(rt, keys: list) -> dict:
             row.update(ok=True, present=bool(facts.get("present")),
                        folder=_fact_int(facts.get("folder"), -1), pinned=bool(facts.get("pinned")),
                        unread=_fact_int(facts.get("unread")), muted=bool(facts.get("muted")),
+                       mentions=_fact_int(facts.get("mentions")), unread_mark=bool(facts.get("unread_mark")),
                        in_main=bool(facts.get("in_main")), in_archive=bool(facts.get("in_archive")),
                        hash_known=bool(facts.get("hash_known")), archived=folder_word(facts),
                        quieted=bool(data.get("service_chat_quieted")))
