@@ -51,6 +51,18 @@ def _peer_retryable(error) -> bool:
     return type(error).__name__ in _PEER_RETRY_CLASSES
 
 
+def dialog_archived(dialog) -> bool:
+    """v2.66: is a raw dialog row in the archive folder?
+
+    Layers differ: the folder is carried as ``folder_id`` (1 = archive; absent
+    or 0 = the main chat list) and newer layers may add an ``archived`` flag.
+    """
+    folder = getattr(dialog, "folder_id", None)
+    if isinstance(folder, int) and not isinstance(folder, bool):
+        return folder == 1
+    return bool(getattr(dialog, "archived", False))
+
+
 # v2.46 delete read-back. Presence is read from the chat's OWN history: a
 # multi-id messages.getMessages call is never trusted, because with a list of
 # ids Telegram can answer "empty" for ids a single-id read still returns (seen
@@ -875,6 +887,29 @@ class TelethonAdapter:
             folder_peers=[types.InputFolderPeer(peer=peer, folder_id=1)]))
         return True
 
+    async def service_chat_archived(self) -> bool | None:
+        """v2.66: where this account's own service chat sits right now.
+
+        True = archive folder, False = main chat list, None = Telegram reports
+        no dialog row for it (the chat is not in the list at all). Read-only:
+        one messages.getPeerDialogs call, no message body is read.
+        """
+        from telethon import functions
+        from telethon.tl.types import InputDialogPeer, InputPeerUser
+        try:
+            result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
+                peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
+        except Exception as error:
+            if not _peer_retryable(error):
+                raise
+            peer = await call_once(self, self.client.get_input_entity, SERVICE_USER_ID)
+            result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
+                peers=[InputDialogPeer(peer=peer)]))
+        dialogs = getattr(result, "dialogs", None) or []
+        if not dialogs:
+            return None
+        return dialog_archived(dialogs[0])
+
     async def mute_chat(self, username: str) -> bool:
         """v2.42: mute ANY saved peer (e.g. the forward target) forever."""
         from telethon import functions, types
@@ -1275,6 +1310,25 @@ class PyrogramAdapter:
         """Move the official service chat of THIS account into the archive folder."""
         await self.client.archive_chats([SERVICE_USER_ID])
         return True
+
+    async def service_chat_archived(self) -> bool | None:
+        """v2.66: where this account's own service chat sits right now.
+
+        True = archive folder, False = main chat list, None = Telegram reports
+        no dialog row for it (the chat is not in the list at all). Read-only.
+        """
+        from pyrogram import raw
+        from pyrogram.errors import PeerIdInvalid
+        try:
+            peer = await self.client.resolve_peer(SERVICE_USER_ID)
+        except (KeyError, ValueError, PeerIdInvalid):
+            peer = raw.types.InputPeerUser(user_id=SERVICE_USER_ID, access_hash=0)
+        result = await self.client.invoke(raw.functions.messages.GetPeerDialogs(
+            peers=[raw.types.InputDialogPeer(peer=peer)]))
+        dialogs = getattr(result, "dialogs", None) or []
+        if not dialogs:
+            return None
+        return dialog_archived(dialogs[0])
 
     async def mute_chat(self, username: str) -> bool:
         """v2.42: mute ANY saved peer (e.g. the forward target) forever."""

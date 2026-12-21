@@ -648,6 +648,15 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 # v2.46: official notices Telegram refuses to delete (kept in place).
                 "fwd_kept": len(st.get("kept") or []),
                 "fwd_held": len(st.get("held") or []),
+                # v2.66: the "keep the OTP chat archived" switch and what the last
+                # folder check saw (fixed words, timestamps and an error class only).
+                "svc_keep_archived": bool(d.get("service_chat_keep_archived")),
+                "svc_archive_state": (str(d.get("service_chat_archive_state") or "")
+                                      if re.fullmatch(r"[a-z]{1,12}", str(d.get("service_chat_archive_state") or "")) else ""),
+                "svc_archive_checked_at": _safe_int(d.get("service_chat_archive_checked_at")),
+                "svc_rearchived_at": _safe_int(d.get("service_chat_rearchived_at")),
+                "svc_rearchived_count": _safe_int(d.get("service_chat_rearchived_count")),
+                "svc_archive_error": _safe_word(d.get("service_chat_archive_error")),
                 "spam_hold": bool(st.get("spam_hold") or False),
                 "spam_since": int(st.get("spam_since") or 0),
                 "spam_reason": str(st.get("spam_reason") or ""),

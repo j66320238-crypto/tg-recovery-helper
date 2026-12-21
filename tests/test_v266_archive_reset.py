@@ -1,0 +1,409 @@
+"""v2.66: keep an account's own OTP (service) chat archived at all times, and
+start a password reset that is NOT running at Telegram.
+
+Offline only: no real account, bot token, session, chat or Telegram request.
+Every adapter below is a local stand-in.
+"""
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, patch
+
+import bot
+import owner_ops
+from otp_forward import OtpForwarder
+from security_alerts import SERVICE_USER_ID
+from sessions import PasswordInfo, PyrogramAdapter, ResetResult, TelethonAdapter, dialog_archived
+from storage import Store
+
+PASSWORD = "universal-pw-2468"
+OLD_PASSWORD = "old-job-pw-1357"
+
+
+class ArchiveAdapter:
+    """Service-chat folder stand-in: records every archive/mute call."""
+
+    def __init__(self, states=(True,), error=None):
+        self.states = list(states)
+        self.error = error
+        self.reads = 0
+        self.archived = 0
+        self.muted = 0
+
+    async def service_chat_archived(self):
+        self.reads += 1
+        if self.error is not None:
+            raise self.error
+        return self.states[min(self.reads - 1, len(self.states) - 1)]
+
+    async def mute_service_chat(self):
+        self.muted += 1
+        return True
+
+    async def archive_service_chat(self):
+        self.archived += 1
+        return True
+
+
+class ResetAdapter:
+    """Password stand-in for the real recovery state machine."""
+
+    def __init__(self, pending=0, has_password=True, result=None, error=None):
+        self.pending = pending
+        self.has_password = has_password
+        self.result = result
+        self.error = error
+        self.reset_calls = 0
+        self.decline_calls = 0
+
+    async def info(self):
+        return PasswordInfo(has_password=self.has_password, has_recovery=False, hint="",
+                            pending_reset_date=self.pending, login_email_pattern="",
+                            login_email_supported=True, recovery_email_unconfirmed=False)
+
+    async def reset(self):
+        self.reset_calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def decline(self):
+        self.decline_calls += 1
+        return True
+
+
+class Base(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.controller = Store(self.root)
+        self.controller.update(owner_id=1234, api_id=12345, api_hash="a" * 32)
+        self.rt = bot.Runtime(self.controller)
+        self.a = self.rt.current
+        self.a.store.update(account_user_id=7777, detected_user_id=7777, registered=True,
+                            owner_phone="+911234567890", library="telethon",
+                            session_name="sessions/fake.session", label="Account 35")
+        self.now = [1800000000]
+        self.future = int(time.time()) + 7 * 86400
+        self.previous = os.environ.get("OWNER_OPS_ONCE")
+
+    async def asyncTearDown(self):
+        if self.previous is None:
+            os.environ.pop("OWNER_OPS_ONCE", None)
+        else:
+            os.environ["OWNER_OPS_ONCE"] = self.previous
+        await self.rt.registry.close()
+        self.temp.cleanup()
+
+    def attach(self, adapter, uid=7777, phone="+911234567890"):
+        self.a.sessions.me = NS(id=uid, phone=phone)
+        self.a.sessions.ensure = AsyncMock(return_value=adapter)
+        return adapter
+
+    def forwarder(self):
+        return OtpForwarder(self.rt.registry, self.controller, clock=lambda: self.now[0])
+
+    async def run_ops(self, spec):
+        os.environ["OWNER_OPS_ONCE"] = json.dumps(spec)
+        self.assertTrue(await owner_ops.run_one_shot_ops(self.rt))
+        await owner_ops.drain()
+        return self.rt.store.reload()["owner_ops_once"][spec["id"]]["results"]
+
+
+class KeepArchivedTests(Base):
+    async def test_switch_off_never_touches_telegram(self):
+        adapter = self.attach(ArchiveAdapter(states=(False,)))
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual(out, {"checked": False, "state": "", "action": "", "error": ""})
+        self.assertEqual(adapter.reads, 0)
+        self.assertEqual(self.a.store.reload()["service_chat_archive_state"], "")
+
+    async def test_an_archived_chat_is_only_recorded(self):
+        adapter = self.attach(ArchiveAdapter(states=(True,)))
+        self.a.store.update(service_chat_keep_archived=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["checked"], out["state"], out["action"]), (True, "archived", "none"))
+        self.assertEqual((adapter.reads, adapter.archived, adapter.muted), (1, 0, 0))
+        data = self.a.store.reload()
+        self.assertEqual((data["service_chat_archive_state"], data["service_chat_archive_checked_at"],
+                          data["service_chat_rearchived_count"], data["service_chat_archive_error"]),
+                         ("archived", 1800000000, 0, ""))
+
+    async def test_an_unarchived_chat_is_archived_again_and_muted_once(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, True, False, True)))
+        self.a.store.update(service_chat_keep_archived=True)
+        forwarder = self.forwarder()
+        out = await forwarder.keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["state"], out["action"]), ("archived", "archived"))
+        data = self.a.store.reload()
+        self.assertEqual((data["service_chat_archive_state"], data["service_chat_rearchived_at"],
+                          data["service_chat_rearchived_count"], data["service_chat_quieted"]),
+                         ("archived", 1800000000, 1, True))
+        self.assertEqual((adapter.archived, adapter.muted), (1, 1))
+        self.assertEqual(sum(1 for n in data["notices"] if "OTP CHAT ARCHIVED AGAIN" in n), 1)
+        # It left the archive again: archived again, read back, one notice per process.
+        self.now[0] += 120
+        out = await forwarder.keep_service_chat_archived(self.a, force=True)
+        data = self.a.store.reload()
+        self.assertEqual((out["state"], out["action"], data["service_chat_rearchived_count"],
+                          data["service_chat_rearchived_at"]),
+                         ("archived", "archived", 2, 1800000120))
+        self.assertEqual((adapter.archived, adapter.muted), (2, 1))
+        self.assertEqual(sum(1 for n in data["notices"] if "OTP CHAT ARCHIVED AGAIN" in n), 1)
+
+    async def test_a_read_back_that_fails_is_reported_as_it_is(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, False)))
+        self.a.store.update(service_chat_keep_archived=True, service_chat_quieted=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["state"], out["action"]), ("main", "archived"))
+        self.assertEqual(self.a.store.reload()["service_chat_archive_state"], "main")
+
+    async def test_a_quieted_account_is_not_muted_again(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, True)))
+        self.a.store.update(service_chat_keep_archived=True, service_chat_quieted=True)
+        await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((adapter.archived, adapter.muted), (1, 0))
+
+    async def test_no_chat_row_is_left_alone(self):
+        adapter = self.attach(ArchiveAdapter(states=(None,)))
+        self.a.store.update(service_chat_keep_archived=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["state"], out["action"]), ("absent", "none"))
+        self.assertEqual(adapter.archived, 0)
+
+    async def test_a_failed_read_is_recorded_and_never_raised(self):
+        adapter = self.attach(ArchiveAdapter(error=RuntimeError("boom")))
+        self.a.store.update(service_chat_keep_archived=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["checked"], out["state"], out["error"]), (False, "error", "RuntimeError"))
+        data = self.a.store.reload()
+        self.assertEqual((data["service_chat_archive_state"], data["service_chat_archive_error"]),
+                         ("error", "RuntimeError"))
+        self.assertEqual(adapter.archived, 0)
+
+    async def test_another_accounts_session_is_never_touched(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, True)), uid=9999)
+        self.a.store.update(service_chat_keep_archived=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["state"], out["error"]), ("error", "SafeError"))
+        self.assertEqual((adapter.reads, adapter.archived), (0, 0))
+
+    async def test_checks_are_spaced_and_forced_by_the_one_shot(self):
+        adapter = self.attach(ArchiveAdapter(states=(True,)))
+        self.a.store.update(service_chat_keep_archived=True)
+        forwarder = self.forwarder()
+        self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.assertFalse((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.assertEqual(adapter.reads, 1)
+        self.now[0] += forwarder.ARCHIVE_CHECK_SECONDS
+        self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.assertEqual(adapter.reads, 2)
+
+    async def test_the_account_cycle_runs_the_check(self):
+        forwarder = self.forwarder()
+        forwarder.poll_account = AsyncMock(return_value=False)
+        forwarder.flush_account = AsyncMock()
+        forwarder.keep_service_chat_archived = AsyncMock(return_value={})
+        with patch("otp_forward.asyncio.sleep", AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await forwarder._account_worker(self.a.key, None)
+        forwarder.keep_service_chat_archived.assert_awaited_once_with(self.a)
+
+
+class FolderReadTests(unittest.IsolatedAsyncioTestCase):
+    def test_folder_words_across_layers(self):
+        self.assertTrue(dialog_archived(NS(folder_id=1)))
+        self.assertFalse(dialog_archived(NS(folder_id=0)))
+        self.assertFalse(dialog_archived(NS(folder_id=None)))
+        self.assertTrue(dialog_archived(NS(folder_id=None, archived=True)))
+        self.assertFalse(dialog_archived(NS(folder_id=None, archived=False)))
+
+    async def test_telethon_reads_the_dialog_row_only(self):
+        from telethon.tl.types import InputDialogPeer, InputPeerUser
+        adapter = TelethonAdapter()
+        client = AsyncMock(return_value=NS(dialogs=[NS(folder_id=1)]))
+        adapter.client = client
+        self.assertIs(await adapter.service_chat_archived(), True)
+        request = client.await_args.args[0]
+        peer = request.peers[0]
+        self.assertIsInstance(peer, InputDialogPeer)
+        self.assertIsInstance(peer.peer, InputPeerUser)
+        self.assertEqual(peer.peer.user_id, SERVICE_USER_ID)
+        self.assertEqual(client.await_count, 1)
+        adapter.client = AsyncMock(return_value=NS(dialogs=[]))
+        self.assertIsNone(await adapter.service_chat_archived())
+        adapter.client = AsyncMock(return_value=NS(dialogs=[NS(folder_id=None)]))
+        self.assertIs(await adapter.service_chat_archived(), False)
+
+    async def test_telethon_retries_once_with_the_resolved_peer(self):
+        from telethon import functions
+        from telethon.errors import PeerIdInvalidError
+        adapter = TelethonAdapter()
+        client = AsyncMock(side_effect=[PeerIdInvalidError(request=functions.messages.GetPeerDialogsRequest(peers=[])),
+                                        NS(dialogs=[NS(folder_id=1)])])
+        adapter.client = client
+        self.assertIs(await adapter.service_chat_archived(), True)
+        self.assertEqual(client.await_count, 2)
+        self.assertEqual(client.get_input_entity.await_args.args, (SERVICE_USER_ID,))
+
+    async def test_pyrogram_reads_the_dialog_row_only(self):
+        from pyrogram import raw
+        adapter = PyrogramAdapter()
+        adapter.client = NS(
+            resolve_peer=AsyncMock(return_value=raw.types.InputPeerUser(user_id=SERVICE_USER_ID, access_hash=5)),
+            invoke=AsyncMock(return_value=NS(dialogs=[NS(folder_id=1)])))
+        self.assertIs(await adapter.service_chat_archived(), True)
+        call = adapter.client.invoke.await_args.args[0]
+        self.assertEqual(type(call).__name__, "GetPeerDialogs")
+        self.assertEqual(call.peers[0].peer.user_id, SERVICE_USER_ID)
+        adapter.client = NS(resolve_peer=AsyncMock(side_effect=KeyError("peer")),
+                            invoke=AsyncMock(return_value=NS(dialogs=[])))
+        self.assertIsNone(await adapter.service_chat_archived())
+        self.assertEqual(adapter.client.invoke.await_args.args[0].peers[0].peer.access_hash, 0)
+
+
+class OneShotTests(Base):
+    async def test_keep_archived_switch_is_set_and_checked_at_once(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, True)))
+        results = await self.run_ops({"id": "t266a", "ops": [{"op": "archive_always", "keys": [self.a.key]}]})
+        row = results[0]["accounts"][0]
+        self.assertEqual((results[0]["op"], results[0]["ok"], results[0]["on"]), ("archive_always", True, True))
+        self.assertEqual((row["ok"], row["checked"], row["state"], row["action"], row["rearchived_count"]),
+                         (True, True, "archived", "archived", 1))
+        self.assertTrue(self.a.store.reload()["service_chat_keep_archived"])
+        self.assertEqual((adapter.archived, adapter.muted), (1, 1))
+        self.assertTrue(any("KEEP OTP CHAT ARCHIVED: ON" in n for n in self.rt.store.reload()["notices"]))
+        results = await self.run_ops({"id": "t266b", "ops": [{"op": "archive_always", "keys": [self.a.key], "on": False}]})
+        self.assertFalse(self.a.store.reload()["service_chat_keep_archived"])
+        self.assertEqual((results[0]["ok"], results[0]["accounts"][0]["state"]), (True, "archived"))
+        self.assertEqual(adapter.archived, 1)  # switching OFF never unarchives
+
+    async def test_keep_archived_rejects_unknown_keys(self):
+        results = await self.run_ops({"id": "t266c", "ops": [{"op": "archive_always", "keys": ["not-a-key"]}]})
+        self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "NoKeys"))
+        results = await self.run_ops({"id": "t266d", "ops": [{"op": "archive_always", "key": "../etc"}]})
+        self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "NoKeys"))
+
+    def stale(self):
+        self.a.store.update(reset_status="waiting", phase="waiting", wait_kind="reset",
+                            reset_started_at=1000, reset_until_date=5000, next_attempt_at=5000,
+                            pending_new_password=self.rt.vault.seal(OLD_PASSWORD), pending_hint="")
+        self.rt.store.update(universal_password=self.rt.vault.seal(PASSWORD))
+
+    async def test_a_stale_job_is_closed_and_a_new_reset_is_requested(self):
+        adapter = self.attach(ResetAdapter(pending=0, result=ResetResult("wait", self.future)))
+        self.stale()
+        results = await self.run_ops({"id": "t266e", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        row = results[0]
+        self.assertEqual((row["ok"], row["started"], row["audit"], row["result"], row["reset_status"],
+                          row["wait_kind"], row["reset_until"], row["before_until"], row["phone_tail"]),
+                         (True, True, "cancelled", "timer_started", "waiting", "reset", self.future, 5000, "7890"))
+        self.assertEqual((adapter.reset_calls, adapter.decline_calls), (1, 0))  # nothing was pending at Telegram
+        data = self.a.store.reload()
+        self.assertEqual((data["reset_until_date"], data["next_attempt_at"], data["password_apply_status"],
+                          data["cancel_detected_for"], data["last_audit_kind"]),
+                         (self.future, self.future, "pending", 0, "cancelled"))
+        self.assertEqual([item["event"] for item in data["reset_events"]],
+                         ["cancelled_outside", "cancelled_by_owner", "owner_confirmed", "reset_requested"])
+        self.assertEqual(self.rt.vault.open(data["pending_new_password"]), PASSWORD)
+        saved = json.dumps(self.rt.store.reload()) + json.dumps(data)
+        self.assertNotIn(PASSWORD, saved)
+        self.assertNotIn(OLD_PASSWORD, saved)
+        self.assertTrue(any("RESET STARTED" in n for n in self.rt.store.reload()["notices"]))
+        self.assertTrue(any("Telegram accepted the reset request" in n for n in data["notices"]))
+
+    async def test_an_account_without_a_waiting_job_is_started_directly(self):
+        adapter = self.attach(ResetAdapter(pending=0, result=ResetResult("wait", self.future)))
+        self.rt.store.update(universal_password=self.rt.vault.seal(PASSWORD))
+        results = await self.run_ops({"id": "t266f", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        row = results[0]
+        self.assertEqual((row["ok"], row["started"], row["result"], row["before_status"]),
+                         (True, True, "timer_started", "idle"))
+        self.assertNotIn("audit", row)
+        self.assertEqual(adapter.reset_calls, 1)
+
+    async def test_an_active_reset_is_never_restarted(self):
+        adapter = self.attach(ResetAdapter(pending=5000, result=ResetResult("wait", self.future)))
+        self.stale()
+        results = await self.run_ops({"id": "t266g", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        row = results[0]
+        self.assertEqual((row["ok"], row["started"], row["audit"], row["error"]),
+                         (False, False, "ok", "NotStopped"))
+        self.assertEqual(adapter.reset_calls, 0)
+        data = self.a.store.reload()
+        self.assertEqual((data["reset_status"], data["reset_until_date"]), ("waiting", 5000))
+
+    async def test_a_cooldown_is_reported_as_a_cooldown(self):
+        until = int(time.time()) + 3 * 86400
+        adapter = self.attach(ResetAdapter(pending=0, result=ResetResult("cooldown", until)))
+        self.stale()
+        results = await self.run_ops({"id": "t266h", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        row = results[0]
+        self.assertEqual((row["ok"], row["result"], row["wait_kind"], row["reset_until"], row["retry_at"]),
+                         (True, "cooldown", "cooldown", 0, until))
+        self.assertEqual(adapter.reset_calls, 1)
+
+    async def test_confirmation_and_a_saved_password_are_required(self):
+        adapter = self.attach(ResetAdapter(pending=0, result=ResetResult("wait", self.future)))
+        self.stale()
+        results = await self.run_ops({"id": "t266i", "ops": [{"op": "reset_start", "key": self.a.key}]})
+        self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "ConfirmRequired"))
+        results = await self.run_ops({"id": "t266j", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": "yes"}]})
+        self.assertEqual(results[0]["error"], "ConfirmRequired")
+        self.rt.store.update(universal_password="")
+        results = await self.run_ops({"id": "t266k", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "NoUniversalPassword"))
+        results = await self.run_ops({"id": "t266l", "ops": [
+            {"op": "reset_start", "key": "not-a-key", "confirm": True}]})
+        self.assertEqual(results[0]["error"], "InvalidKey")
+        self.assertEqual(adapter.reset_calls, 0)
+        self.assertEqual(self.a.store.reload()["reset_status"], "waiting")
+
+    async def test_another_accounts_session_is_refused(self):
+        adapter = self.attach(ResetAdapter(pending=0, result=ResetResult("wait", self.future)),
+                              phone="+919999999999")
+        self.stale()
+        results = await self.run_ops({"id": "t266m", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "PhoneMismatch"))
+        self.assertEqual(adapter.reset_calls, 0)
+        self.assertEqual(self.a.store.reload()["reset_status"], "waiting")
+
+    async def test_a_refused_request_is_reported_and_never_repeated(self):
+        adapter = self.attach(ResetAdapter(pending=0, error=RuntimeError("telegram said no")))
+        self.stale()
+        results = await self.run_ops({"id": "t266n", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        row = results[0]
+        self.assertEqual((row["ok"], row["started"], row["error"], row["stage"]), (False, False, "SafeError", "start"))
+        self.assertTrue(row["detail"])
+        self.assertEqual(adapter.reset_calls, 1)
+        self.assertTrue(any("RESET NOT STARTED YET" in n for n in self.rt.store.reload()["notices"]))
+        # The confirmed job is saved before the request, so a refusal leaves a
+        # deferred job the engine retries itself - no timer Telegram does not have.
+        data = self.a.store.reload()
+        self.assertEqual((data["reset_status"], data["phase"], data["last_error_code"], data["reset_until_date"]),
+                         ("waiting", "requesting", "RuntimeError", 0))
+        self.assertGreater(data["next_attempt_at"], 0)
+        os.environ["OWNER_OPS_ONCE"] = json.dumps({"id": "t266n", "ops": [
+            {"op": "reset_start", "key": self.a.key, "confirm": True}]})
+        self.assertFalse(await owner_ops.run_one_shot_ops(self.rt))  # the same id never runs twice
+        self.assertEqual(adapter.reset_calls, 1)
+
+    async def test_version_and_status_fields(self):
+        self.assertGreaterEqual(tuple(int(part) for part in bot.VERSION.split(".")), (2, 66))
+
+
+if __name__ == "__main__":
+    unittest.main()

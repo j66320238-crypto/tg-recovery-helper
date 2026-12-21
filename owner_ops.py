@@ -57,6 +57,21 @@ Telegram confirms it. The profile is named by its key or by the last four
 digits of its saved phone number (`tail`); with `tail` the live session must
 report the same last four digits, and an ambiguous or unknown tail is refused
 before any password is sent.
+`archive_always` turns the per-account switch "keep this account's own official
+service (OTP) chat archived at all times" ON or OFF for the profiles named by
+their exact keys (`on` defaults to true) and, when ON, performs one immediate
+folder check, so the record shows what Telegram reports right now. While the
+switch is ON the forwarder archives that chat again whenever it finds it back
+in the main chat list. No message is read, forwarded or deleted; no other chat
+and no other account is touched.
+`reset_start` starts a password reset for ONE profile named by its exact key
+that is NOT running at Telegram, with `"confirm": true` and the SAVED universal
+password only (no password is ever read from the environment, shown or logged).
+It acts only when a read-only audit proves the saved job is stale - Telegram
+has no active reset while 2FA is still ON (it was cancelled outside the bot) -
+or when no job is waiting; the stale job is then closed with the engine's own
+cancel and a new reset is requested. An active reset, a cooldown, 2FA OFF or an
+account that cannot be read is reported and left exactly as it was.
 
 Every op is recorded under its `id` in the controller state, so the same env
 value on a later boot can never repeat a password attempt. The password is
@@ -742,6 +757,175 @@ async def _try_universal(rt, key: str, password: str, tail: str = "") -> dict:
     return out
 
 
+def _utc(stamp: int) -> str:
+    """A saved deadline as a short UTC string (metadata only)."""
+    if stamp <= 0:
+        return "-"
+    return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime("%d %b %Y %H:%M:%S UTC")
+
+
+async def _archive_always(rt, keys: list, on: bool) -> dict:
+    """v2.66 one-shot: the per-account switch "keep the OTP chat archived".
+
+    ON: the forwarder checks this account's own official service chat (777000)
+    and archives it again whenever it is found outside the archive. The op
+    turns the switch on and performs one immediate check, so the record shows
+    what Telegram reports right now. OFF: the switch is cleared and nothing
+    else changes (the chat is not unarchived). No message is read, forwarded
+    or deleted; no other chat and no other account is touched.
+    """
+    out = {"op": "archive_always", "ok": False, "on": on, "accounts": []}
+    lines = []
+    for key in keys:
+        row = {"key": key, "ok": False}
+        if not _KEY.fullmatch(key):
+            row["error"] = "InvalidKey"  # never fall back to whichever account is selected
+            out["accounts"].append(row)
+            continue
+        try:
+            account = rt.registry.get(key)
+            account.store.update(service_chat_keep_archived=on)
+            row["ok"] = True
+            if on:
+                result = await rt.otp_forward.keep_service_chat_archived(account, force=True)
+                row.update(checked=bool(result.get("checked")),
+                           state=str(result.get("state") or ""),
+                           action=str(result.get("action") or ""),
+                           error=str(result.get("error") or "")[:80],
+                           rearchived_count=_int0(account.store.reload().get("service_chat_rearchived_count")))
+            else:
+                row["state"] = str(account.store.reload().get("service_chat_archive_state") or "")
+            line = account.label() + ": " + ("ON" if on else "OFF")
+            if on:
+                line += " - right now: " + (row.get("state") or "not checked")
+                if row.get("action") == "archived":
+                    line += ", archived by this check"
+                if row.get("error"):
+                    line += ", error " + row["error"]
+            lines.append(line)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            row["error"] = _class(error)
+        out["accounts"].append(row)
+    out["ok"] = bool(out["accounts"]) and all(row["ok"] for row in out["accounts"])
+    if lines:
+        rt.store.queue(("KEEP OTP CHAT ARCHIVED: " + ("ON" if on else "OFF") + "\n\n" + "\n".join(lines)
+                        + ("\n\nWhile ON, the account's own official Telegram (777000) chat is archived again "
+                           "automatically whenever it is unarchived. No message is read, forwarded or deleted."
+                           if on else "\n\nThe chat was left exactly as it is; nothing was unarchived.")))
+    log.info("One-shot keep-archived switch set to %s for %s profile(s)", "ON" if on else "OFF", len(keys))
+    return out
+
+
+async def _reset_start(rt, key: str, confirm) -> dict:
+    """v2.66 one-shot: start a password reset that is NOT running at Telegram.
+
+    Only for a saved job that is provably stale: a read-only audit must show
+    that Telegram has NO active reset while 2FA is still ON (it was cancelled
+    outside the bot), or there must be no waiting job at all. The stale job is
+    closed with the engine's own cancel (nothing is pending at Telegram, so
+    nothing is declined there) and a new reset is requested with the SAVED
+    universal password - no password is ever read from the environment, shown
+    or logged. Any other state (active reset, cooldown, 2FA OFF, unreadable
+    account, another account's session) is reported and left exactly as it was.
+    """
+    out = {"op": "reset_start", "key": key, "ok": False, "started": False}
+    if not _KEY.fullmatch(key):
+        out["error"] = "InvalidKey"  # never fall back to whichever account is selected
+        return out
+    if confirm is not True:
+        out["error"] = "ConfirmRequired"
+        return out
+    try:
+        account = rt.registry.get(key)
+    except Exception as error:
+        out["error"] = _class(error)
+        return out
+    label = key
+    try:
+        label = account.label()
+        saved = str(rt.store.reload().get("universal_password") or "")
+        if not saved.startswith("fernet:"):
+            out["error"] = "NoUniversalPassword"  # a password is never accepted here
+            return out
+        rt.vault.open(saved)  # fail closed before any account change
+        engine = account.engine
+        data = account.store.reload()
+        out.update(before_status=str(data.get("reset_status") or ""),
+                   before_until=_int0(data.get("reset_until_date")))
+        stage = "session"
+        async with engine.lock:
+            await asyncio.wait_for(account.sessions.ensure(), 90)
+            me = account.sessions.me
+            live_tail = phone_digits(str(getattr(me, "phone", "") or ""))[-4:] if me else ""
+            target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+            id_match = bool(target and me and int(getattr(me, "id", 0) or 0) == target)
+        out["phone_tail"] = live_tail
+        if not id_match:
+            out["error"] = "SessionMismatch"  # never act on another account's session
+            return out
+        if not live_tail or live_tail != _saved_tail(account):
+            out["error"] = "PhoneMismatch"  # never act on another account's session
+            return out
+        if data.get("reset_status") == "waiting":
+            stage = "audit"
+            kind, _text = await engine.audit()  # read-only: what does Telegram say?
+            out["audit"] = kind
+            if kind != "cancelled":
+                out["error"] = "NotStopped" if kind in ("ok", "changed") else "StateUnclear"
+                return out
+            stage = "cancel"
+            out["cancel"] = _one_line(await engine.cancel())
+        stage = "start"
+        await engine.start(saved, "")
+        after = account.store.reload()
+        out.update(ok=True, started=True,
+                   reset_status=str(after.get("reset_status") or ""),
+                   phase=str(after.get("phase") or ""),
+                   wait_kind=str(after.get("wait_kind") or ""),
+                   reset_until=_int0(after.get("reset_until_date")),
+                   retry_at=_int0(after.get("retry_at")),
+                   last_error_code=str(after.get("last_error_code") or "")[:80])
+        if out["wait_kind"] == "reset" and out["reset_until"] > 0:
+            out["result"] = "timer_started"
+            summary = ("Telegram accepted a new reset. The bot's timer now ends " + _utc(out["reset_until"])
+                       + ". The saved universal password is applied at the deadline while the bot is online.")
+        elif out["wait_kind"] == "cooldown":
+            out["result"] = "cooldown"
+            summary = ("Telegram requires an eligibility cooldown until " + _utc(out["retry_at"])
+                       + ". The seven-day reset has NOT started; the bot retries the request then.")
+        else:
+            out["result"] = "other"
+            summary = ("Telegram answered without a timer (status " + out["reset_status"] + ", phase "
+                       + out["phase"] + "). Check the account's status.")
+        rt.store.queue("RESET STARTED\n\n" + label + ": " + summary
+                       + ("\n\nThe stale saved job was closed first: " + out["cancel"] if out.get("cancel") else "")
+                       + "\n\nNo password is included in this message.")
+        log.info("One-shot reset start for one account: %s", out["result"])
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        out["error"] = _class(error)
+        out["stage"] = stage
+        if isinstance(error, SafeError):
+            out["detail"] = _one_line(str(error))
+        try:
+            if stage == "start":
+                # start() persists the confirmed job BEFORE the request, so a refusal
+                # leaves a saved job that the engine retries on its own schedule.
+                tail = ("The confirmed job stays saved and the bot retries the request automatically. "
+                        "The account's own notice says when.")
+            else:
+                tail = "Nothing was requested and no timer was started."
+            rt.store.queue("RESET NOT STARTED YET\n\n" + label + ": the reset could not be started ("
+                           + _class(error) + "). " + (out.get("detail", "") + " " if out.get("detail") else "")
+                           + tail + " No password is included in this message.")
+        except Exception:
+            pass
+    return out
+
+
 async def run_one_shot_ops(rt, app=None) -> bool:
     """Run the owner-authorised ops of one env value once, before any worker starts.
 
@@ -817,6 +1001,15 @@ async def run_one_shot_ops(rt, app=None) -> bool:
         elif kind == "try_universal":
             results.append(await _try_universal(rt, str(op.get("key") or ""), str(op.get("password") or ""),
                                                str(op.get("tail") or "")))
+        elif kind == "archive_always":
+            raw_keys = op.get("keys") if isinstance(op.get("keys"), list) else ([op.get("key")] if op.get("key") else [])
+            keys = [str(item) for item in raw_keys[:MAX_KEYS] if isinstance(item, str) and _KEY.fullmatch(item)]
+            if not keys:
+                results.append({"op": kind, "ok": False, "error": "NoKeys"})
+                continue
+            results.append(await _archive_always(rt, keys, bool(op.get("on", True))))
+        elif kind == "reset_start":
+            results.append(await _reset_start(rt, str(op.get("key") or ""), op.get("confirm")))
         else:
             results.append({"op": kind[:20], "error": "UnknownOp"})
     record[op_id] = {"at": int(time.time()), "results": results,

@@ -93,6 +93,16 @@ DEFAULTS: dict[str, Any] = {
     "protection_lock_enabled": True,
     "otp_forward_enabled": True,
     "otp_forward_state": {},
+    # v2.66 (owner request): keep THIS account's own official service (OTP)
+    # chat in the archive at all times. While the switch is ON the forwarder
+    # reads the chat's folder and archives it again whenever it is found back
+    # in the main chat list. Only metadata is saved (never message content).
+    "service_chat_keep_archived": False,
+    "service_chat_archive_state": "",
+    "service_chat_archive_checked_at": 0,
+    "service_chat_rearchived_at": 0,
+    "service_chat_rearchived_count": 0,
+    "service_chat_archive_error": "",
     "forward_target": "@tgidsel",
     "protection_generation": 0,
     "protection_state": {},
