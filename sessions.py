@@ -63,6 +63,21 @@ def dialog_archived(dialog) -> bool:
     return bool(getattr(dialog, "archived", False))
 
 
+def folder_word(facts: dict) -> bool | None:
+    """v2.66: the folder of a service chat from service_chat_folder_facts().
+
+    The dialog row's own folder wins; otherwise the two listings decide. A row
+    without a folder that neither listing reaches is treated as the main list
+    (the listings only read the first 100 rows)."""
+    if facts.get("folder") == 1:
+        return True
+    if facts.get("in_main"):
+        return False
+    if facts.get("in_archive"):
+        return True
+    return False if facts.get("present") else None
+
+
 # v2.46 delete read-back. Presence is read from the chat's OWN history: a
 # multi-id messages.getMessages call is never trusted, because with a list of
 # ids Telegram can answer "empty" for ids a single-id read still returns (seen
@@ -887,15 +902,19 @@ class TelethonAdapter:
             folder_peers=[types.InputFolderPeer(peer=peer, folder_id=1)]))
         return True
 
-    async def service_chat_archived(self) -> bool | None:
-        """v2.66: where this account's own service chat sits right now.
+    async def service_chat_folder_facts(self) -> dict:
+        """v2.66: where this account's own service chat sits, with the facts.
 
-        True = archive folder, False = main chat list, None = Telegram reports
-        no dialog row for it (the chat is not in the list at all). Read-only:
-        one messages.getPeerDialogs call, no message body is read.
+        ``present``/``folder``/``pinned``/``unread``/``muted`` come from the
+        dialog row (messages.getPeerDialogs, no message body); ``in_main`` and
+        ``in_archive`` are the two folder listings (messages.getDialogs, first
+        100 rows each) and stay false when the row already names the archive.
+        Read-only.
         """
-        from telethon import functions
+        from telethon import functions, types
         from telethon.tl.types import InputDialogPeer, InputPeerUser
+        facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
+                 "in_main": False, "in_archive": False}
         try:
             result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
                 peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
@@ -906,9 +925,37 @@ class TelethonAdapter:
             result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
                 peers=[InputDialogPeer(peer=peer)]))
         dialogs = getattr(result, "dialogs", None) or []
-        if not dialogs:
-            return None
-        return dialog_archived(dialogs[0])
+        if dialogs:
+            row = dialogs[0]
+            folder = getattr(row, "folder_id", None)
+            unread = getattr(row, "unread_count", 0)
+            mute_until = getattr(getattr(row, "notify_settings", None), "mute_until", None)
+            facts.update(present=True,
+                         folder=folder if isinstance(folder, int) and not isinstance(folder, bool) else -1,
+                         pinned=bool(getattr(row, "pinned", False)),
+                         unread=unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
+                         muted=isinstance(mute_until, int) and not isinstance(mute_until, bool)
+                         and mute_until > time.time())
+        if facts["folder"] == 1:
+            return facts  # the row's own folder is the archive: no listing needed
+        for key, folder in (("in_main", 0), ("in_archive", 1)):
+            listing = await call_once(self, self.client, functions.messages.GetDialogsRequest(
+                offset_date=None, offset_id=0, offset_peer=types.InputPeerEmpty(), limit=100,
+                hash=0, folder_id=folder))
+            for row in (getattr(listing, "dialogs", None) or []):
+                peer = getattr(row, "peer", None)
+                if peer is not None and int(getattr(peer, "user_id", 0) or 0) == SERVICE_USER_ID:
+                    facts[key] = True
+                    break
+        return facts
+
+    async def service_chat_archived(self) -> bool | None:
+        """v2.66: where this account's own service chat sits right now.
+
+        True = archive folder, False = main chat list, None = Telegram shows
+        the chat in neither listing (it is not in the list at all). Read-only.
+        """
+        return folder_word(await self.service_chat_folder_facts())
 
     async def mute_chat(self, username: str) -> bool:
         """v2.42: mute ANY saved peer (e.g. the forward target) forever."""
@@ -1311,14 +1358,19 @@ class PyrogramAdapter:
         await self.client.archive_chats([SERVICE_USER_ID])
         return True
 
-    async def service_chat_archived(self) -> bool | None:
-        """v2.66: where this account's own service chat sits right now.
+    async def service_chat_folder_facts(self) -> dict:
+        """v2.66: where this account's own service chat sits, with the facts.
 
-        True = archive folder, False = main chat list, None = Telegram reports
-        no dialog row for it (the chat is not in the list at all). Read-only.
+        ``present``/``folder``/``pinned``/``unread``/``muted`` come from the
+        dialog row (messages.getPeerDialogs, no message body); ``in_main`` and
+        ``in_archive`` are the two folder listings (messages.getDialogs, first
+        100 rows each) and stay false when the row already names the archive.
+        Read-only.
         """
         from pyrogram import raw
         from pyrogram.errors import PeerIdInvalid
+        facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
+                 "in_main": False, "in_archive": False}
         try:
             peer = await self.client.resolve_peer(SERVICE_USER_ID)
         except (KeyError, ValueError, PeerIdInvalid):
@@ -1326,9 +1378,37 @@ class PyrogramAdapter:
         result = await self.client.invoke(raw.functions.messages.GetPeerDialogs(
             peers=[raw.types.InputDialogPeer(peer=peer)]))
         dialogs = getattr(result, "dialogs", None) or []
-        if not dialogs:
-            return None
-        return dialog_archived(dialogs[0])
+        if dialogs:
+            row = dialogs[0]
+            folder = getattr(row, "folder_id", None)
+            unread = getattr(row, "unread_count", 0)
+            mute_until = getattr(getattr(row, "notify_settings", None), "mute_until", None)
+            facts.update(present=True,
+                         folder=folder if isinstance(folder, int) and not isinstance(folder, bool) else -1,
+                         pinned=bool(getattr(row, "pinned", False)),
+                         unread=unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
+                         muted=isinstance(mute_until, int) and not isinstance(mute_until, bool)
+                         and mute_until > time.time())
+        if facts["folder"] == 1:
+            return facts  # the row's own folder is the archive: no listing needed
+        for key, folder in (("in_main", 0), ("in_archive", 1)):
+            listing = await self.client.invoke(raw.functions.messages.GetDialogs(
+                offset_date=0, offset_id=0, offset_peer=raw.types.InputPeerEmpty(), limit=100,
+                hash=0, folder_id=folder))
+            for row in (getattr(listing, "dialogs", None) or []):
+                dialog_peer = getattr(row, "peer", None)
+                if dialog_peer is not None and int(getattr(dialog_peer, "user_id", 0) or 0) == SERVICE_USER_ID:
+                    facts[key] = True
+                    break
+        return facts
+
+    async def service_chat_archived(self) -> bool | None:
+        """v2.66: where this account's own service chat sits right now.
+
+        True = archive folder, False = main chat list, None = Telegram shows
+        the chat in neither listing (it is not in the list at all). Read-only.
+        """
+        return folder_word(await self.service_chat_folder_facts())
 
     async def mute_chat(self, username: str) -> bool:
         """v2.42: mute ANY saved peer (e.g. the forward target) forever."""

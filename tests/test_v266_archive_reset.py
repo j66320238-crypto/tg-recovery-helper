@@ -14,11 +14,14 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
+from pyrogram import raw as pyrogram_raw
+
 import bot
 import owner_ops
 from otp_forward import OtpForwarder
 from security_alerts import SERVICE_USER_ID
-from sessions import PasswordInfo, PyrogramAdapter, ResetResult, TelethonAdapter, dialog_archived
+from sessions import (PasswordInfo, PyrogramAdapter, ResetResult, TelethonAdapter, dialog_archived,
+                      folder_word)
 from storage import Store
 
 PASSWORD = "universal-pw-2468"
@@ -106,7 +109,9 @@ class Base(unittest.IsolatedAsyncioTestCase):
         return adapter
 
     def forwarder(self):
-        return OtpForwarder(self.rt.registry, self.controller, clock=lambda: self.now[0])
+        forwarder = OtpForwarder(self.rt.registry, self.controller, clock=lambda: self.now[0])
+        forwarder.ARCHIVE_SETTLE_SECONDS = 0  # no real pause before the read-back
+        return forwarder
 
     async def run_ops(self, spec):
         os.environ["OWNER_OPS_ONCE"] = json.dumps(spec)
@@ -204,6 +209,35 @@ class KeepArchivedTests(Base):
         self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
         self.assertEqual(adapter.reads, 2)
 
+    async def test_an_archive_telegram_did_not_apply_is_reported_and_slowed_down(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, False, False, False)))
+        self.a.store.update(service_chat_keep_archived=True)
+        forwarder = self.forwarder()
+        out = await forwarder.keep_service_chat_archived(self.a)
+        data = self.a.store.reload()
+        self.assertEqual((out["state"], out["action"], data["service_chat_archive_state"]),
+                         ("main", "archived", "main"))
+        self.assertEqual(data["service_chat_rearchived_count"], 1)
+        self.assertEqual(sum(1 for n in data["notices"] if "OTP CHAT ARCHIVED AGAIN" in n), 0)
+        # The next check waits longer (120 s) instead of hammering Telegram.
+        self.now[0] += 60
+        self.assertFalse((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.now[0] += 60
+        self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.assertEqual(adapter.archived, 2)
+
+    async def test_a_later_success_resets_the_slowdown(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, False, True, True)))
+        self.a.store.update(service_chat_keep_archived=True)
+        forwarder = self.forwarder()
+        self.assertEqual((await forwarder.keep_service_chat_archived(self.a))["state"], "main")
+        self.now[0] += 120
+        out = await forwarder.keep_service_chat_archived(self.a)
+        self.assertEqual((out["state"], out["action"]), ("archived", "none"))
+        self.now[0] += 60
+        self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.assertEqual(adapter.archived, 1)
+
     async def test_the_account_cycle_runs_the_check(self):
         forwarder = self.forwarder()
         forwarder.poll_account = AsyncMock(return_value=False)
@@ -215,6 +249,30 @@ class KeepArchivedTests(Base):
         forwarder.keep_service_chat_archived.assert_awaited_once_with(self.a)
 
 
+class FakeClient:
+    """Telethon client stand-in for the read-only folder calls."""
+
+    def __init__(self, row=None, main=(), archive=(), first_error=None):
+        self.row = row
+        self.main = list(main)
+        self.archive = list(archive)
+        self.first_error = first_error
+        self.calls = []
+        self.get_input_entity = AsyncMock()
+
+    async def __call__(self, request):
+        name = type(request).__name__
+        self.calls.append(name)
+        if self.first_error is not None and len(self.calls) == 1:
+            raise self.first_error
+        if name == "GetPeerDialogsRequest":
+            return NS(dialogs=[] if self.row is None else [self.row])
+        if name == "GetDialogsRequest":
+            users = self.main if request.folder_id == 0 else self.archive
+            return NS(dialogs=[NS(peer=NS(user_id=uid)) for uid in users])
+        raise AssertionError("unexpected request " + name)
+
+
 class FolderReadTests(unittest.IsolatedAsyncioTestCase):
     def test_folder_words_across_layers(self):
         self.assertTrue(dialog_archived(NS(folder_id=1)))
@@ -223,48 +281,89 @@ class FolderReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dialog_archived(NS(folder_id=None, archived=True)))
         self.assertFalse(dialog_archived(NS(folder_id=None, archived=False)))
 
-    async def test_telethon_reads_the_dialog_row_only(self):
+    def test_the_facts_decide_the_folder(self):
+        base = {"present": True, "folder": -1, "in_main": False, "in_archive": False}
+        self.assertIs(folder_word(dict(base, folder=1)), True)  # the row's own folder wins
+        self.assertIs(folder_word(dict(base, in_main=True)), False)
+        self.assertIs(folder_word(dict(base, in_archive=True)), True)
+        self.assertIs(folder_word(dict(base, in_main=True, in_archive=True)), False)
+        self.assertIs(folder_word(base), False)  # a row the listings do not reach is the main list
+        self.assertIsNone(folder_word(dict(base, present=False)))
+
+    async def test_telethon_reads_the_dialog_row_and_both_listings(self):
         from telethon.tl.types import InputDialogPeer, InputPeerUser
         adapter = TelethonAdapter()
-        client = AsyncMock(return_value=NS(dialogs=[NS(folder_id=1)]))
+        client = FakeClient(row=NS(folder_id=1, pinned=False, unread_count=0,
+                                   notify_settings=NS(mute_until=2147483647)))
         adapter.client = client
-        self.assertIs(await adapter.service_chat_archived(), True)
-        request = client.await_args.args[0]
-        peer = request.peers[0]
-        self.assertIsInstance(peer, InputDialogPeer)
-        self.assertIsInstance(peer.peer, InputPeerUser)
-        self.assertEqual(peer.peer.user_id, SERVICE_USER_ID)
-        self.assertEqual(client.await_count, 1)
-        adapter.client = AsyncMock(return_value=NS(dialogs=[]))
-        self.assertIsNone(await adapter.service_chat_archived())
-        adapter.client = AsyncMock(return_value=NS(dialogs=[NS(folder_id=None)]))
+        facts = await adapter.service_chat_folder_facts()
+        self.assertEqual(facts, {"present": True, "folder": 1, "pinned": False, "unread": 0, "muted": True,
+                                 "in_main": False, "in_archive": False})
+        self.assertEqual(client.calls, ["GetPeerDialogsRequest"])  # the row's own folder ends the read
+        request = client.get_input_entity  # untouched: the explicit service peer is tried first
+        self.assertEqual(request.await_count, 0)
+        client.row = None
+        client.archive = []
+        client.calls = []
+        self.assertEqual(await adapter.service_chat_folder_facts(),
+                         {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
+                          "in_main": False, "in_archive": False})
+        # The row itself carries the official-service peer and nothing else is read for it.
+        adapter.client = FakeClient(row=NS(folder_id=None, pinned=True, unread_count=2,
+                                           notify_settings=NS(mute_until=0)), main=[1, SERVICE_USER_ID])
+        self.assertIs(await adapter.service_chat_archived(), False)
         self.assertIs(await adapter.service_chat_archived(), False)
 
-    async def test_telethon_retries_once_with_the_resolved_peer(self):
+    async def test_telethon_uses_the_service_peer_and_retries_once(self):
         from telethon import functions
         from telethon.errors import PeerIdInvalidError
+        from telethon.tl.types import InputDialogPeer, InputPeerUser
         adapter = TelethonAdapter()
-        client = AsyncMock(side_effect=[PeerIdInvalidError(request=functions.messages.GetPeerDialogsRequest(peers=[])),
-                                        NS(dialogs=[NS(folder_id=1)])])
+        client = FakeClient(row=NS(folder_id=1, pinned=False, unread_count=0, notify_settings=None),
+                            first_error=PeerIdInvalidError(request=functions.messages.GetPeerDialogsRequest(peers=[])))
         adapter.client = client
         self.assertIs(await adapter.service_chat_archived(), True)
-        self.assertEqual(client.await_count, 2)
+        self.assertEqual(client.calls, ["GetPeerDialogsRequest", "GetPeerDialogsRequest"])
         self.assertEqual(client.get_input_entity.await_args.args, (SERVICE_USER_ID,))
+        # First attempt addresses the service user directly; the retry uses the resolved peer.
+        adapter.client = FakeClient(row=None, main=[SERVICE_USER_ID])
+        self.assertIs(await adapter.service_chat_archived(), False)
+        adapter.client = FakeClient(row=None, archive=[SERVICE_USER_ID])
+        self.assertIs(await adapter.service_chat_archived(), True)
+        adapter.client = FakeClient(row=None)
+        self.assertIsNone(await adapter.service_chat_archived())
+        self.assertIsInstance(InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0)), InputDialogPeer)
 
-    async def test_pyrogram_reads_the_dialog_row_only(self):
-        from pyrogram import raw
+    async def test_pyrogram_reads_the_dialog_row_and_both_listings(self):
+        raw = pyrogram_raw
         adapter = PyrogramAdapter()
+        seen = []
+
+        async def invoke(request):
+            name = type(request).__name__
+            seen.append(name)
+            if name == "GetPeerDialogs":
+                return NS(dialogs=[NS(folder_id=None, pinned=True, unread_count=3,
+                                      notify_settings=NS(mute_until=0))])
+            rows = [NS(peer=NS(user_id=SERVICE_USER_ID))] if request.folder_id == 0 else []
+            return NS(dialogs=rows)
+
         adapter.client = NS(
             resolve_peer=AsyncMock(return_value=raw.types.InputPeerUser(user_id=SERVICE_USER_ID, access_hash=5)),
-            invoke=AsyncMock(return_value=NS(dialogs=[NS(folder_id=1)])))
+            invoke=invoke)
+        facts = await adapter.service_chat_folder_facts()
+        self.assertEqual(facts, {"present": True, "folder": -1, "pinned": True, "unread": 3, "muted": False,
+                                 "in_main": True, "in_archive": False})
+        self.assertEqual(seen, ["GetPeerDialogs", "GetDialogs", "GetDialogs"])
+        self.assertIs(await adapter.service_chat_archived(), False)
+
+        async def empty(request):
+            if type(request).__name__ == "GetPeerDialogs":
+                return NS(dialogs=[])
+            return NS(dialogs=[NS(peer=NS(user_id=SERVICE_USER_ID))] if request.folder_id == 1 else [])
+
+        adapter.client = NS(resolve_peer=AsyncMock(side_effect=KeyError("peer")), invoke=empty)
         self.assertIs(await adapter.service_chat_archived(), True)
-        call = adapter.client.invoke.await_args.args[0]
-        self.assertEqual(type(call).__name__, "GetPeerDialogs")
-        self.assertEqual(call.peers[0].peer.user_id, SERVICE_USER_ID)
-        adapter.client = NS(resolve_peer=AsyncMock(side_effect=KeyError("peer")),
-                            invoke=AsyncMock(return_value=NS(dialogs=[])))
-        self.assertIsNone(await adapter.service_chat_archived())
-        self.assertEqual(adapter.client.invoke.await_args.args[0].peers[0].peer.access_hash, 0)
 
 
 class OneShotTests(Base):
@@ -288,6 +387,24 @@ class OneShotTests(Base):
         self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "NoKeys"))
         results = await self.run_ops({"id": "t266d", "ops": [{"op": "archive_always", "key": "../etc"}]})
         self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "NoKeys"))
+
+    async def test_the_read_only_probe_reports_the_facts(self):
+        class Facts:
+            async def service_chat_folder_facts(self):
+                return {"present": True, "folder": -1, "pinned": True, "unread": 2, "muted": False,
+                        "in_main": True, "in_archive": False}
+
+        self.attach(Facts())
+        self.a.store.update(service_chat_quieted=True)
+        results = await self.run_ops({"id": "t266o", "ops": [{"op": "archive_probe", "keys": [self.a.key]}]})
+        row = results[0]["accounts"][0]
+        self.assertEqual((results[0]["op"], results[0]["ok"], row["ok"], row["present"], row["folder"],
+                          row["pinned"], row["unread"], row["muted"], row["in_main"], row["in_archive"],
+                          row["archived"], row["quieted"]),
+                         ("archive_probe", True, True, True, -1, True, 2, False, True, False, False, True))
+        data = self.a.store.reload()  # read-only: no notice, no switch, no flag
+        self.assertEqual((data["notices"], data["service_chat_keep_archived"], data["service_chat_archive_state"]),
+                         ([], False, ""))
 
     def stale(self):
         self.a.store.update(reset_status="waiting", phase="waiting", wait_kind="reset",

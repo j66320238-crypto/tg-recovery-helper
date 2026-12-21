@@ -64,6 +64,11 @@ folder check, so the record shows what Telegram reports right now. While the
 switch is ON the forwarder archives that chat again whenever it finds it back
 in the main chat list. No message is read, forwarded or deleted; no other chat
 and no other account is touched.
+`archive_probe` is read-only: for the profiles named by their exact keys it
+reports where the account's own service (OTP) chat sits right now - the dialog
+row's folder, pinned and unread flags, whether it is muted, and whether the
+chat appears in the main or the archive folder listing. No message body is
+read and nothing is changed.
 `reset_start` starts a password reset for ONE profile named by its exact key
 that is NOT running at Telegram, with `"confirm": true` and the SAVED universal
 password only (no password is ever read from the environment, shown or logged).
@@ -89,7 +94,7 @@ import time
 
 from accounts import PROFILE_KEY
 from login_guard import guard_state
-from sessions import call_once, phone_digits
+from sessions import call_once, folder_word, phone_digits
 from storage import SafeError
 
 log = logging.getLogger(__name__)
@@ -818,6 +823,46 @@ async def _archive_always(rt, keys: list, on: bool) -> dict:
     return out
 
 
+def _fact_int(value, default: int = 0) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+async def _archive_probe(rt, keys: list) -> dict:
+    """v2.66 one-shot, read-only: where the OTP chat of the named profiles sits."""
+    out = {"op": "archive_probe", "ok": False, "accounts": []}
+    for key in keys:
+        row = {"key": key, "ok": False}
+        if not _KEY.fullmatch(key):
+            row["error"] = "InvalidKey"  # never fall back to whichever account is selected
+            out["accounts"].append(row)
+            continue
+        try:
+            account = rt.registry.get(key)
+            data = account.store.reload()
+            async with account.engine.lock:
+                adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+                me = account.sessions.me
+                target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+                if not target or not me or int(getattr(me, "id", 0) or 0) != target:
+                    row["error"] = "SessionMismatch"  # never read another account's session
+                    out["accounts"].append(row)
+                    continue
+                facts = await asyncio.wait_for(adapter.service_chat_folder_facts(), 120)
+            row.update(ok=True, present=bool(facts.get("present")),
+                       folder=_fact_int(facts.get("folder"), -1), pinned=bool(facts.get("pinned")),
+                       unread=_fact_int(facts.get("unread")), muted=bool(facts.get("muted")),
+                       in_main=bool(facts.get("in_main")), in_archive=bool(facts.get("in_archive")),
+                       archived=folder_word(facts), quieted=bool(data.get("service_chat_quieted")))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            row["error"] = _class(error)
+        out["accounts"].append(row)
+    out["ok"] = bool(out["accounts"]) and all(item["ok"] for item in out["accounts"])
+    log.info("One-shot archive probe finished for %s profile(s)", len(keys))
+    return out
+
+
 async def _reset_start(rt, key: str, confirm) -> dict:
     """v2.66 one-shot: start a password reset that is NOT running at Telegram.
 
@@ -1008,6 +1053,13 @@ async def run_one_shot_ops(rt, app=None) -> bool:
                 results.append({"op": kind, "ok": False, "error": "NoKeys"})
                 continue
             results.append(await _archive_always(rt, keys, bool(op.get("on", True))))
+        elif kind == "archive_probe":
+            raw_keys = op.get("keys") if isinstance(op.get("keys"), list) else ([op.get("key")] if op.get("key") else [])
+            keys = [str(item) for item in raw_keys[:MAX_KEYS] if isinstance(item, str) and _KEY.fullmatch(item)]
+            if not keys:
+                results.append({"op": kind, "ok": False, "error": "NoKeys"})
+                continue
+            results.append(await _archive_probe(rt, keys))
         elif kind == "reset_start":
             results.append(await _reset_start(rt, str(op.get("key") or ""), op.get("confirm")))
         else:

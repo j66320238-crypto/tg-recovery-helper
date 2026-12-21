@@ -214,6 +214,8 @@ class OtpForwarder:
     MAX_KEPT = MAX_KEPT  # v2.46: Telegram-refused notices remembered per account.
     KEPT_RETRY_AFTER = KEPT_RETRY_AFTER  # v2.46: one quiet retry a day.
     ARCHIVE_CHECK_SECONDS = 60  # v2.66: spacing between folder checks of a keep-archived service chat.
+    ARCHIVE_MAX_SECONDS = 900  # v2.66: longest spacing after an archive Telegram did not apply.
+    ARCHIVE_SETTLE_SECONDS = 3  # v2.66: pause before the read-back, so the folder change has landed.
     ARCHIVE_BUDGET = 180  # v2.66: one check (connect + read + re-archive + read-back) can never hang a cycle.
 
     def __init__(self, registry, controller, clock=time.time):
@@ -223,6 +225,7 @@ class OtpForwarder:
         self._delete_tasks = set()
         self._sweep_at = {}
         self._archive_at = {}  # v2.66: per-account time of the next keep-archived check.
+        self._archive_backoff = {}  # v2.66: consecutive archive attempts Telegram did not apply.
         self._archive_log_at = {}  # v2.66: repeat-suppression for the check's warning line.
         self._rearchive_notified = set()  # v2.66: one owner notice per account and process.
         self._unblock_notified = set()  # v2.47: one owner notice per account and process.
@@ -1217,8 +1220,14 @@ class OtpForwarder:
             "session is down are forwarded as soon as a fresh session file is added "
             "with /addaccount. Forwarding for every other account continues.")
 
+    def _archive_interval(self, misses: int) -> int:
+        """v2.66: seconds before the next folder check; longer after every miss."""
+        return min(self.ARCHIVE_CHECK_SECONDS * (2 ** max(0, misses)), self.ARCHIVE_MAX_SECONDS)
+
     async def _rearchive_notice(self, account) -> None:
-        """v2.66: tell the owner once per process that the OTP chat had left the archive."""
+        """v2.66: tell the owner once per process that the OTP chat had left the archive.
+
+        Only after the read-back confirms the chat is back in the archive."""
         if account.key in self._rearchive_notified:
             return
         self._rearchive_notified.add(account.key)
@@ -1260,7 +1269,8 @@ class OtpForwarder:
             return out
         if not force and self._archive_at.get(account.key, 0) > now:
             return out
-        self._archive_at[account.key] = now + self.ARCHIVE_CHECK_SECONDS
+        misses = self._archive_backoff.get(account.key, 0)
+        self._archive_at[account.key] = now + self._archive_interval(misses)
         target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
         try:
             async with account.engine.lock:
@@ -1275,8 +1285,16 @@ class OtpForwarder:
                     if not data.get("service_chat_quieted"):
                         await asyncio.wait_for(adapter.mute_service_chat(), RPC_TIMEOUT)
                     await asyncio.wait_for(adapter.archive_service_chat(), RPC_TIMEOUT)
+                    await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
                     state = await asyncio.wait_for(adapter.service_chat_archived(), RPC_TIMEOUT)
                     action = "archived"
+                if state is False and action == "archived":
+                    # Telegram accepted the request but still shows the main list:
+                    # report it as it is and wait longer before the next attempt.
+                    self._archive_backoff[account.key] = min(misses + 1, 8)
+                else:
+                    self._archive_backoff[account.key] = 0
+                self._archive_at[account.key] = now + self._archive_interval(self._archive_backoff[account.key])
                 word = "archived" if state is True else ("main" if state is False else "absent")
                 changes = {"service_chat_archive_state": word,
                            "service_chat_archive_checked_at": now,
@@ -1290,10 +1308,15 @@ class OtpForwarder:
                         changes["service_chat_quieted"] = True
                 await _io(account.store.update, **changes)
                 out.update(checked=True, state=word, action=action)
-                if action == "archived":
+                if action == "archived" and state is True:
                     log.info("Service chat was outside the archive for %s; it has been archived again",
                              getattr(account, "key", "?"))
                     await self._rearchive_notice(account)
+                elif action == "archived":
+                    if now - self._archive_log_at.get(account.key, 0) >= 900:
+                        self._archive_log_at[account.key] = now
+                        log.warning("Service chat of %s is still in the main chat list after an archive "
+                                    "request; the next attempt waits longer", getattr(account, "key", "?"))
         except asyncio.CancelledError:
             raise
         except Exception as error:
