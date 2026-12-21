@@ -209,6 +209,22 @@ class KeepArchivedTests(Base):
         self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
         self.assertEqual(adapter.reads, 2)
 
+    async def test_the_row_facts_are_saved_as_metadata(self):
+        class FactsAdapter(ArchiveAdapter):
+            async def service_chat_folder_facts(self):
+                self.reads += 1
+                in_main = self.states[min(self.reads - 1, len(self.states) - 1)] is False
+                return {"present": True, "folder": -1, "unread": 0, "in_main": in_main,
+                        "in_archive": not in_main, "pinned": False, "muted": True, "hash_known": True}
+
+        adapter = self.attach(FactsAdapter(states=(False, True)))
+        self.a.store.update(service_chat_keep_archived=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a)
+        self.assertEqual((out["state"], out["action"]), ("archived", "archived"))
+        self.assertEqual(self.a.store.reload()["service_chat_archive_detail"],
+                         "folder=-1 unread=0 in_main=0 in_archive=1 pinned=0 muted=1 hash_known=1")
+        self.assertEqual(adapter.archived, 1)
+
     async def test_an_archive_telegram_did_not_apply_is_reported_and_slowed_down(self):
         adapter = self.attach(ArchiveAdapter(states=(False, False, False, False)))
         self.a.store.update(service_chat_keep_archived=True)
@@ -252,24 +268,31 @@ class KeepArchivedTests(Base):
 class FakeClient:
     """Telethon client stand-in for the read-only folder calls."""
 
-    def __init__(self, row=None, main=(), archive=(), first_error=None):
+    def __init__(self, row=None, main=(), archive=(), first_error=None, user_hash=0):
         self.row = row
         self.main = list(main)
         self.archive = list(archive)
         self.first_error = first_error
+        self.user_hash = user_hash
         self.calls = []
+        self.requests = []
         self.get_input_entity = AsyncMock()
 
     async def __call__(self, request):
         name = type(request).__name__
         self.calls.append(name)
+        self.requests.append(request)
         if self.first_error is not None and len(self.calls) == 1:
             raise self.first_error
         if name == "GetPeerDialogsRequest":
             return NS(dialogs=[] if self.row is None else [self.row])
         if name == "GetDialogsRequest":
             users = self.main if request.folder_id == 0 else self.archive
-            return NS(dialogs=[NS(peer=NS(user_id=uid)) for uid in users])
+            return NS(dialogs=[NS(peer=NS(user_id=uid)) for uid in users], users=[])
+        if name == "GetUsersRequest":
+            return [NS(id=SERVICE_USER_ID, access_hash=self.user_hash)]
+        if name in ("EditPeerFoldersRequest", "UpdateNotifySettingsRequest"):
+            return True  # both answer Bool / Updates; only the request matters here
         raise AssertionError("unexpected request " + name)
 
 
@@ -298,7 +321,7 @@ class FolderReadTests(unittest.IsolatedAsyncioTestCase):
         adapter.client = client
         facts = await adapter.service_chat_folder_facts()
         self.assertEqual(facts, {"present": True, "folder": 1, "pinned": False, "unread": 0, "muted": True,
-                                 "in_main": False, "in_archive": False})
+                                 "in_main": False, "in_archive": False, "hash_known": False})
         self.assertEqual(client.calls, ["GetPeerDialogsRequest"])  # the row's own folder ends the read
         request = client.get_input_entity  # untouched: the explicit service peer is tried first
         self.assertEqual(request.await_count, 0)
@@ -307,7 +330,7 @@ class FolderReadTests(unittest.IsolatedAsyncioTestCase):
         client.calls = []
         self.assertEqual(await adapter.service_chat_folder_facts(),
                          {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
-                          "in_main": False, "in_archive": False})
+                          "in_main": False, "in_archive": False, "hash_known": False})
         # The row itself carries the official-service peer and nothing else is read for it.
         adapter.client = FakeClient(row=NS(folder_id=None, pinned=True, unread_count=2,
                                            notify_settings=NS(mute_until=0)), main=[1, SERVICE_USER_ID])
@@ -334,6 +357,31 @@ class FolderReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await adapter.service_chat_archived())
         self.assertIsInstance(InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0)), InputDialogPeer)
 
+    async def test_the_writes_use_the_access_hash_this_account_knows(self):
+        adapter = TelethonAdapter()
+        adapter.client = FakeClient(user_hash=987654321)
+        self.assertTrue(await adapter.archive_service_chat())
+        request = adapter.client.requests[-1]
+        self.assertEqual(type(request).__name__, "EditPeerFoldersRequest")
+        self.assertEqual(request.folder_peers[0].folder_id, 1)
+        self.assertEqual(request.folder_peers[0].peer.access_hash, 987654321)
+        self.assertTrue(await adapter.mute_service_chat())
+        self.assertEqual(adapter.client.requests[-1].peer.access_hash, 987654321)
+        self.assertEqual(adapter.client.calls.count("GetUsersRequest"), 1)  # remembered for the next write
+        bare = TelethonAdapter()
+        bare.client = FakeClient(user_hash=0)
+        await bare.archive_service_chat()
+        self.assertEqual(bare.client.requests[-1].folder_peers[0].peer.access_hash, 0)
+
+    def test_a_mute_until_is_read_as_a_timestamp_or_a_datetime(self):
+        from datetime import datetime, timedelta, timezone
+        from sessions import _muted
+        self.assertTrue(_muted(2147483647))
+        self.assertFalse(_muted(0))
+        self.assertFalse(_muted(None))
+        self.assertTrue(_muted(datetime.now(timezone.utc) + timedelta(days=1)))
+        self.assertFalse(_muted(datetime.now(timezone.utc) - timedelta(days=1)))
+
     async def test_pyrogram_reads_the_dialog_row_and_both_listings(self):
         raw = pyrogram_raw
         adapter = PyrogramAdapter()
@@ -343,17 +391,19 @@ class FolderReadTests(unittest.IsolatedAsyncioTestCase):
             name = type(request).__name__
             seen.append(name)
             if name == "GetPeerDialogs":
-                return NS(dialogs=[NS(folder_id=None, pinned=True, unread_count=3,
+                return NS(dialogs=[NS(folder_id=None, pinned=False, unread_count=0,
                                       notify_settings=NS(mute_until=0))])
-            rows = [NS(peer=NS(user_id=SERVICE_USER_ID))] if request.folder_id == 0 else []
+            rows = [NS(peer=NS(user_id=SERVICE_USER_ID), folder_id=None, pinned=True, unread_count=3,
+                       notify_settings=NS(mute_until=0))] if request.folder_id == 0 else []
             return NS(dialogs=rows)
 
         adapter.client = NS(
             resolve_peer=AsyncMock(return_value=raw.types.InputPeerUser(user_id=SERVICE_USER_ID, access_hash=5)),
             invoke=invoke)
         facts = await adapter.service_chat_folder_facts()
+        # The account's own list row decides pinned/unread/muted, not the single-row read.
         self.assertEqual(facts, {"present": True, "folder": -1, "pinned": True, "unread": 3, "muted": False,
-                                 "in_main": True, "in_archive": False})
+                                 "in_main": True, "in_archive": False, "hash_known": True})
         self.assertEqual(seen, ["GetPeerDialogs", "GetDialogs", "GetDialogs"])
         self.assertIs(await adapter.service_chat_archived(), False)
 
@@ -400,8 +450,8 @@ class OneShotTests(Base):
         row = results[0]["accounts"][0]
         self.assertEqual((results[0]["op"], results[0]["ok"], row["ok"], row["present"], row["folder"],
                           row["pinned"], row["unread"], row["muted"], row["in_main"], row["in_archive"],
-                          row["archived"], row["quieted"]),
-                         ("archive_probe", True, True, True, -1, True, 2, False, True, False, False, True))
+                          row["hash_known"], row["archived"], row["quieted"]),
+                         ("archive_probe", True, True, True, -1, True, 2, False, True, False, False, False, True))
         data = self.a.store.reload()  # read-only: no notice, no switch, no flag
         self.assertEqual((data["notices"], data["service_chat_keep_archived"], data["service_chat_archive_state"]),
                          ([], False, ""))

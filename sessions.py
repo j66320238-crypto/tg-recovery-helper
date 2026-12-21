@@ -63,6 +63,30 @@ def dialog_archived(dialog) -> bool:
     return bool(getattr(dialog, "archived", False))
 
 
+def _dialog_facts(facts: dict, row) -> None:
+    """v2.66.1: fill the row facts (folder, pinned, unread, muted) from a dialog row."""
+    folder = getattr(row, "folder_id", None)
+    unread = getattr(row, "unread_count", 0)
+    facts.update(present=True,
+                 folder=folder if isinstance(folder, int) and not isinstance(folder, bool) else -1,
+                 pinned=bool(getattr(row, "pinned", False)),
+                 unread=unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
+                 muted=_muted(getattr(getattr(row, "notify_settings", None), "mute_until", None)))
+
+
+def _muted(mute_until) -> bool:
+    """v2.66.1: is a notify-settings mute_until still in the future?
+
+    Telethon hands the field over as a datetime, Pyrogram's raw types as an int."""
+    if isinstance(mute_until, datetime):
+        if mute_until.tzinfo is None:
+            mute_until = mute_until.replace(tzinfo=timezone.utc)
+        return mute_until > datetime.now(timezone.utc)
+    if isinstance(mute_until, int) and not isinstance(mute_until, bool):
+        return mute_until > time.time()
+    return False
+
+
 def folder_word(facts: dict) -> bool | None:
     """v2.66: the folder of a service chat from service_chat_folder_facts().
 
@@ -876,14 +900,31 @@ class TelethonAdapter:
         await self.client.delete_dialog(entity)  # The chat must leave the list too.
         return removed
 
+    async def _service_peer(self):
+        """v2.66.1: the official-service peer with the access hash THIS account
+        knows for it (a dialog-level write addressed by the bare id can be
+        accepted and still change nothing)."""
+        from telethon import functions, types
+        from telethon.tl.types import InputPeerUser
+        if not getattr(self, "_service_access_hash", 0):
+            try:
+                users = await call_once(self, self.client, functions.users.GetUsersRequest(
+                    [types.InputUser(SERVICE_USER_ID, 0)]))
+            except Exception as error:
+                if not _peer_retryable(error):
+                    raise
+                users = []
+            for user in users or []:
+                if int(getattr(user, "id", 0) or 0) == SERVICE_USER_ID:
+                    value = getattr(user, "access_hash", None)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        self._service_access_hash = value
+        return InputPeerUser(SERVICE_USER_ID, int(getattr(self, "_service_access_hash", 0) or 0))
+
     async def mute_service_chat(self) -> bool:
         """Mute the official service chat for THIS account, forever and silently."""
         from telethon import functions, types
-        try:
-            peer = await call_once(self, self.client.get_input_entity, SERVICE_USER_ID)
-        except ValueError:
-            from telethon.tl.types import InputPeerUser
-            peer = InputPeerUser(SERVICE_USER_ID, 0)
+        peer = await self._service_peer()
         await call_once(self, self.client, functions.account.UpdateNotifySettingsRequest(
             peer=peer,
             settings=types.InputPeerNotifySettings(show_previews=False, silent=True,
@@ -893,11 +934,7 @@ class TelethonAdapter:
     async def archive_service_chat(self) -> bool:
         """Move the official service chat of THIS account into the archive folder."""
         from telethon import functions, types
-        try:
-            peer = await call_once(self, self.client.get_input_entity, SERVICE_USER_ID)
-        except ValueError:
-            from telethon.tl.types import InputPeerUser
-            peer = InputPeerUser(SERVICE_USER_ID, 0)
+        peer = await self._service_peer()
         await call_once(self, self.client, functions.folders.EditPeerFoldersRequest(
             folder_peers=[types.InputFolderPeer(peer=peer, folder_id=1)]))
         return True
@@ -906,15 +943,18 @@ class TelethonAdapter:
         """v2.66: where this account's own service chat sits, with the facts.
 
         ``present``/``folder``/``pinned``/``unread``/``muted`` come from the
-        dialog row (messages.getPeerDialogs, no message body); ``in_main`` and
-        ``in_archive`` are the two folder listings (messages.getDialogs, first
-        100 rows each) and stay false when the row already names the archive.
+        account's own dialog row - the folder listing (messages.getDialogs,
+        first 100 rows each) when it shows the chat, otherwise the single-row
+        read (messages.getPeerDialogs, no message body); ``in_main`` and
+        ``in_archive`` say which listing shows it and stay false when the row
+        already names the archive. ``hash_known`` only says whether this
+        account has an access hash for the service user (never the value).
         Read-only.
         """
         from telethon import functions, types
         from telethon.tl.types import InputDialogPeer, InputPeerUser
         facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
-                 "in_main": False, "in_archive": False}
+                 "in_main": False, "in_archive": False, "hash_known": False}
         try:
             result = await call_once(self, self.client, functions.messages.GetPeerDialogsRequest(
                 peers=[InputDialogPeer(peer=InputPeerUser(SERVICE_USER_ID, 0))]))
@@ -926,27 +966,26 @@ class TelethonAdapter:
                 peers=[InputDialogPeer(peer=peer)]))
         dialogs = getattr(result, "dialogs", None) or []
         if dialogs:
-            row = dialogs[0]
-            folder = getattr(row, "folder_id", None)
-            unread = getattr(row, "unread_count", 0)
-            mute_until = getattr(getattr(row, "notify_settings", None), "mute_until", None)
-            facts.update(present=True,
-                         folder=folder if isinstance(folder, int) and not isinstance(folder, bool) else -1,
-                         pinned=bool(getattr(row, "pinned", False)),
-                         unread=unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
-                         muted=isinstance(mute_until, int) and not isinstance(mute_until, bool)
-                         and mute_until > time.time())
+            _dialog_facts(facts, dialogs[0])
         if facts["folder"] == 1:
+            facts["hash_known"] = bool(getattr(self, "_service_access_hash", 0))
             return facts  # the row's own folder is the archive: no listing needed
         for key, folder in (("in_main", 0), ("in_archive", 1)):
             listing = await call_once(self, self.client, functions.messages.GetDialogsRequest(
                 offset_date=None, offset_id=0, offset_peer=types.InputPeerEmpty(), limit=100,
                 hash=0, folder_id=folder))
+            for user in (getattr(listing, "users", None) or []):
+                if int(getattr(user, "id", 0) or 0) == SERVICE_USER_ID:
+                    value = getattr(user, "access_hash", None)
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        self._service_access_hash = value
             for row in (getattr(listing, "dialogs", None) or []):
                 peer = getattr(row, "peer", None)
                 if peer is not None and int(getattr(peer, "user_id", 0) or 0) == SERVICE_USER_ID:
                     facts[key] = True
+                    _dialog_facts(facts, row)  # the account's own list row wins
                     break
+        facts["hash_known"] = bool(getattr(self, "_service_access_hash", 0))
         return facts
 
     async def service_chat_archived(self) -> bool | None:
@@ -1362,33 +1401,28 @@ class PyrogramAdapter:
         """v2.66: where this account's own service chat sits, with the facts.
 
         ``present``/``folder``/``pinned``/``unread``/``muted`` come from the
-        dialog row (messages.getPeerDialogs, no message body); ``in_main`` and
-        ``in_archive`` are the two folder listings (messages.getDialogs, first
-        100 rows each) and stay false when the row already names the archive.
+        account's own dialog row - the folder listing (messages.getDialogs,
+        first 100 rows each) when it shows the chat, otherwise the single-row
+        read (messages.getPeerDialogs, no message body); ``in_main`` and
+        ``in_archive`` say which listing shows it and stay false when the row
+        already names the archive. ``hash_known`` only says whether this
+        account has an access hash for the service user (never the value).
         Read-only.
         """
         from pyrogram import raw
         from pyrogram.errors import PeerIdInvalid
         facts = {"present": False, "folder": -1, "pinned": False, "unread": 0, "muted": False,
-                 "in_main": False, "in_archive": False}
+                 "in_main": False, "in_archive": False, "hash_known": False}
         try:
             peer = await self.client.resolve_peer(SERVICE_USER_ID)
         except (KeyError, ValueError, PeerIdInvalid):
             peer = raw.types.InputPeerUser(user_id=SERVICE_USER_ID, access_hash=0)
+        facts["hash_known"] = bool(getattr(peer, "access_hash", 0))
         result = await self.client.invoke(raw.functions.messages.GetPeerDialogs(
             peers=[raw.types.InputDialogPeer(peer=peer)]))
         dialogs = getattr(result, "dialogs", None) or []
         if dialogs:
-            row = dialogs[0]
-            folder = getattr(row, "folder_id", None)
-            unread = getattr(row, "unread_count", 0)
-            mute_until = getattr(getattr(row, "notify_settings", None), "mute_until", None)
-            facts.update(present=True,
-                         folder=folder if isinstance(folder, int) and not isinstance(folder, bool) else -1,
-                         pinned=bool(getattr(row, "pinned", False)),
-                         unread=unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
-                         muted=isinstance(mute_until, int) and not isinstance(mute_until, bool)
-                         and mute_until > time.time())
+            _dialog_facts(facts, dialogs[0])
         if facts["folder"] == 1:
             return facts  # the row's own folder is the archive: no listing needed
         for key, folder in (("in_main", 0), ("in_archive", 1)):
@@ -1399,6 +1433,7 @@ class PyrogramAdapter:
                 dialog_peer = getattr(row, "peer", None)
                 if dialog_peer is not None and int(getattr(dialog_peer, "user_id", 0) or 0) == SERVICE_USER_ID:
                     facts[key] = True
+                    _dialog_facts(facts, row)  # the account's own list row wins
                     break
         return facts
 

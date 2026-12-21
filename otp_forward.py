@@ -22,9 +22,23 @@ import time
 
 from login_guard import locked
 from security_alerts import retry_delay, stamp
+from sessions import folder_word
 from storage import SafeError
 
 IO_TIMEOUT = 15.0  # v2.45: one shared-disk state operation may never hang the loop.
+
+
+def _facts_line(facts: dict) -> str:
+    """v2.66.1: the folder facts as one short metadata line (never a value of
+    the account: flags, a count and the folder number only)."""
+    def number(name, default):
+        value = facts.get(name, default)
+        return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+    words = ["folder=" + str(number("folder", -1)), "unread=" + str(number("unread", 0))]
+    words += [name + "=" + ("1" if facts.get(name) else "0")
+              for name in ("in_main", "in_archive", "pinned", "muted", "hash_known")]
+    return " ".join(words)[:120]
 
 
 async def _io(fn, *args, timeout=IO_TIMEOUT, **kwargs):
@@ -1272,13 +1286,22 @@ class OtpForwarder:
         misses = self._archive_backoff.get(account.key, 0)
         self._archive_at[account.key] = now + self._archive_interval(misses)
         target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+
+        async def folder(adapter):
+            """The chat's folder, plus the row facts when the adapter can read them."""
+            facts_fn = getattr(adapter, "service_chat_folder_facts", None)
+            if callable(facts_fn):
+                facts = await asyncio.wait_for(facts_fn(), RPC_TIMEOUT)
+                return folder_word(facts), _facts_line(facts)
+            return await asyncio.wait_for(adapter.service_chat_archived(), RPC_TIMEOUT), ""
+
         try:
             async with account.engine.lock:
                 adapter = await account.sessions.ensure()
                 me = account.sessions.me
                 if not target or not me or int(getattr(me, "id", 0) or 0) != target:
                     raise SafeError("The session ID does not match this account.")
-                state = await asyncio.wait_for(adapter.service_chat_archived(), RPC_TIMEOUT)
+                state, detail = await folder(adapter)
                 action = "none"
                 if state is False:
                     # Back in the main chat list: archive it again (idempotent).
@@ -1286,7 +1309,7 @@ class OtpForwarder:
                         await asyncio.wait_for(adapter.mute_service_chat(), RPC_TIMEOUT)
                     await asyncio.wait_for(adapter.archive_service_chat(), RPC_TIMEOUT)
                     await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
-                    state = await asyncio.wait_for(adapter.service_chat_archived(), RPC_TIMEOUT)
+                    state, detail = await folder(adapter)
                     action = "archived"
                 if state is False and action == "archived":
                     # Telegram accepted the request but still shows the main list:
@@ -1298,6 +1321,7 @@ class OtpForwarder:
                 word = "archived" if state is True else ("main" if state is False else "absent")
                 changes = {"service_chat_archive_state": word,
                            "service_chat_archive_checked_at": now,
+                           "service_chat_archive_detail": detail,
                            "service_chat_archive_error": ""}
                 if action == "archived":
                     count = data.get("service_chat_rearchived_count")

@@ -653,6 +653,8 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "svc_keep_archived": bool(d.get("service_chat_keep_archived")),
                 "svc_archive_state": (str(d.get("service_chat_archive_state") or "")
                                       if re.fullmatch(r"[a-z]{1,12}", str(d.get("service_chat_archive_state") or "")) else ""),
+                "svc_archive_detail": (str(d.get("service_chat_archive_detail") or "")
+                                       if re.fullmatch(r"[a-z_]+=[0-9-]+( [a-z_]+=[0-9-]+){0,8}", str(d.get("service_chat_archive_detail") or "")) else ""),
                 "svc_archive_checked_at": _safe_int(d.get("service_chat_archive_checked_at")),
                 "svc_rearchived_at": _safe_int(d.get("service_chat_rearchived_at")),
                 "svc_rearchived_count": _safe_int(d.get("service_chat_rearchived_count")),

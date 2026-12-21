@@ -99,6 +99,7 @@ DEFAULTS: dict[str, Any] = {
     # in the main chat list. Only metadata is saved (never message content).
     "service_chat_keep_archived": False,
     "service_chat_archive_state": "",
+    "service_chat_archive_detail": "",
     "service_chat_archive_checked_at": 0,
     "service_chat_rearchived_at": 0,
     "service_chat_rearchived_count": 0,
