@@ -251,12 +251,12 @@ class KeepArchivedTests(Base):
                         "in_main": in_main, "in_archive": not in_main, "pinned": False, "muted": True,
                         "hash_known": True}
 
-        adapter = self.attach(UnreadAdapter(states=(False,), applied=False))
+        adapter = self.attach(UnreadAdapter(states=(False,), applied=True))
         self.a.store.update(service_chat_keep_archived=True)
         out = await self.forwarder().keep_service_chat_archived(self.a)
         self.assertEqual((out["state"], out["action"]), ("archived", "archived"))
         self.assertEqual((adapter.archived, adapter.read_chat), (2, 1))
-        self.assertTrue(self.a.store.reload()["service_chat_archive_detail"].endswith("applied=0"))
+        self.assertTrue(self.a.store.reload()["service_chat_archive_detail"].endswith("applied=1 read=1"))
 
     async def test_a_read_chat_is_not_marked_read_again(self):
         class ReadAdapter(ArchiveAdapter):
@@ -269,8 +269,78 @@ class KeepArchivedTests(Base):
         adapter = self.attach(ReadAdapter(states=(False,), applied=False))
         self.a.store.update(service_chat_keep_archived=True)
         out = await self.forwarder().keep_service_chat_archived(self.a)
-        self.assertEqual((out["state"], out["action"]), ("main", "archived"))
+        self.assertEqual((out["state"], out["action"]), ("main", "refused"))
         self.assertEqual((adapter.archived, adapter.read_chat), (1, 0))
+        self.assertTrue(self.a.store.reload()["service_chat_archive_detail"].endswith("applied=0"))
+
+    async def test_a_refusal_is_recorded_noticed_once_and_not_repeated(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, False, False, False), applied=False))
+        self.a.store.update(service_chat_keep_archived=True, service_chat_quieted=True)
+        forwarder = self.forwarder()
+        out = await forwarder.keep_service_chat_archived(self.a)
+        self.assertEqual((out["state"], out["action"]), ("main", "refused"))
+        data = self.a.store.reload()
+        self.assertEqual((data["service_chat_archive_refused_at"], data["service_chat_rearchived_count"],
+                          data["service_chat_archive_refused_notified"], data["service_chat_archive_state"]),
+                         (1800000000, 0, True, "main"))
+        self.assertEqual(sum(1 for n in data["notices"] if "OTP CHAT STAYS IN THE MAIN LIST" in n), 1)
+        self.assertEqual(adapter.archived, 1)
+        # Inside the refusal window a regular check sends no new request and no second notice.
+        self.now[0] += forwarder.ARCHIVE_REFUSED_SECONDS
+        out = await forwarder.keep_service_chat_archived(self.a)
+        self.assertEqual((out["checked"], out["state"], out["action"]), (True, "main", "refused"))
+        self.assertEqual(adapter.archived, 1)
+        data = self.a.store.reload()
+        self.assertEqual(data["service_chat_archive_refused_at"], 1800000000)  # the window began with the request
+        self.assertEqual(sum(1 for n in data["notices"] if "OTP CHAT STAYS IN THE MAIN LIST" in n), 1)
+        # After the window exactly one new request goes out.
+        self.now[0] = 1800000000 + forwarder.ARCHIVE_RETRY_SECONDS
+        self.assertTrue((await forwarder.keep_service_chat_archived(self.a))["checked"])
+        self.assertEqual(adapter.archived, 2)
+        self.assertEqual(self.a.store.reload()["service_chat_archive_refused_at"], self.now[0])
+
+    async def test_a_refused_chat_is_kept_read_without_a_new_request(self):
+        class UnreadAdapter(ArchiveAdapter):
+            def __init__(self):
+                super().__init__(states=(False, False), applied=False)
+                self.unread_seq = [2, 2, 2, 0]
+
+            async def service_chat_folder_facts(self):
+                self.reads += 1
+                unread = self.unread_seq[min(self.reads - 1, len(self.unread_seq) - 1)]
+                return {"present": True, "folder": -1, "unread": unread, "mentions": 0, "unread_mark": False,
+                        "in_main": True, "in_archive": False, "pinned": False, "muted": True, "hash_known": True}
+
+        adapter = self.attach(UnreadAdapter())
+        self.a.store.update(service_chat_keep_archived=True, service_chat_quieted=True)
+        forwarder = self.forwarder()
+        out = await forwarder.keep_service_chat_archived(self.a)
+        self.assertEqual((out["state"], out["action"]), ("main", "refused"))
+        self.assertEqual((adapter.archived, adapter.read_chat), (1, 1))
+        self.assertTrue(self.a.store.reload()["service_chat_archive_detail"].endswith("applied=0 read=1"))
+        # A new unread notice: marked read, still no second archive request.
+        self.now[0] += forwarder.ARCHIVE_REFUSED_SECONDS
+        out = await forwarder.keep_service_chat_archived(self.a)
+        self.assertEqual((out["state"], out["action"]), ("main", "refused"))
+        self.assertEqual((adapter.archived, adapter.read_chat), (1, 2))
+        self.assertTrue(self.a.store.reload()["service_chat_archive_detail"].endswith("applied=0 read=1"))
+
+    async def test_a_later_archive_clears_the_refusal(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, True), applied=True))
+        self.a.store.update(service_chat_keep_archived=True, service_chat_quieted=True,
+                            service_chat_archive_refused_at=1800000000 - 10,
+                            service_chat_archive_refused_notified=True)
+        out = await self.forwarder().keep_service_chat_archived(self.a, force=True)
+        self.assertEqual((out["state"], out["action"]), ("archived", "archived"))
+        self.assertEqual(self.a.store.reload()["service_chat_archive_refused_at"], 0)
+
+    async def test_an_archived_chat_clears_the_refusal_without_a_request(self):
+        adapter = self.attach(ArchiveAdapter(states=(True,), applied=False))
+        self.a.store.update(service_chat_keep_archived=True, service_chat_quieted=True,
+                            service_chat_archive_refused_at=1800000000 - 10)
+        out = await self.forwarder().keep_service_chat_archived(self.a)
+        self.assertEqual((out["state"], out["action"]), ("archived", "none"))
+        self.assertEqual((adapter.archived, self.a.store.reload()["service_chat_archive_refused_at"]), (0, 0))
 
     async def test_an_archive_telegram_did_not_apply_is_reported_and_slowed_down(self):
         adapter = self.attach(ArchiveAdapter(states=(False, False, False, False)))
@@ -513,6 +583,17 @@ class OneShotTests(Base):
         self.assertFalse(self.a.store.reload()["service_chat_keep_archived"])
         self.assertEqual((results[0]["ok"], results[0]["accounts"][0]["state"]), (True, "archived"))
         self.assertEqual(adapter.archived, 1)  # switching OFF never unarchives
+
+    async def test_keep_archived_reports_a_refusal_as_it_is(self):
+        adapter = self.attach(ArchiveAdapter(states=(False, False), applied=False))
+        results = await self.run_ops({"id": "t266e", "ops": [{"op": "archive_always", "keys": [self.a.key]}]})
+        row = results[0]["accounts"][0]
+        self.assertEqual((row["ok"], row["checked"], row["state"], row["action"], row["refused"],
+                          row["rearchived_count"]), (True, True, "main", "refused", True, 0))
+        self.assertEqual(adapter.archived, 1)
+        notices = self.rt.store.reload()["notices"]
+        self.assertTrue(any("Telegram did not move it into the archive" in n for n in notices))
+        self.assertTrue(any("Telegram does not archive the official chat" in n for n in notices))
 
     async def test_keep_archived_rejects_unknown_keys(self):
         results = await self.run_ops({"id": "t266c", "ops": [{"op": "archive_always", "keys": ["not-a-key"]}]})

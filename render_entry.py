@@ -659,6 +659,8 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "svc_rearchived_at": _safe_int(d.get("service_chat_rearchived_at")),
                 "svc_rearchived_count": _safe_int(d.get("service_chat_rearchived_count")),
                 "svc_archive_error": _safe_word(d.get("service_chat_archive_error")),
+                "svc_archive_refused_at": _safe_int(d.get("service_chat_archive_refused_at")),
+                "svc_archive_refused_notified": bool(d.get("service_chat_archive_refused_notified")),
                 "spam_hold": bool(st.get("spam_hold") or False),
                 "spam_since": int(st.get("spam_since") or 0),
                 "spam_reason": str(st.get("spam_reason") or ""),

@@ -774,12 +774,14 @@ def _utc(stamp: int) -> str:
 async def _archive_always(rt, keys: list, on: bool) -> dict:
     """v2.66 one-shot: the per-account switch "keep the OTP chat archived".
 
-    ON: the forwarder checks this account's own official service chat (777000)
-    and archives it again whenever it is found outside the archive. The op
-    turns the switch on and performs one immediate check, so the record shows
-    what Telegram reports right now. OFF: the switch is cleared and nothing
-    else changes (the chat is not unarchived). No message is read, forwarded
-    or deleted; no other chat and no other account is touched.
+    ON: the forwarder checks this account's own official service chat (777000),
+    keeps it muted and read, and archives it again whenever it is found outside
+    the archive. The op turns the switch on and performs one immediate check, so
+    the record shows what Telegram reports right now (Telegram does not move the
+    official chat into the archive: the row then says "refused"). OFF: the switch
+    is cleared and nothing else changes (the chat is not unarchived). No message
+    text is read, nothing is forwarded or deleted; no other chat and no other
+    account is touched.
     """
     out = {"op": "archive_always", "ok": False, "on": on, "accounts": []}
     lines = []
@@ -799,6 +801,7 @@ async def _archive_always(rt, keys: list, on: bool) -> dict:
                            state=str(result.get("state") or ""),
                            action=str(result.get("action") or ""),
                            error=str(result.get("error") or "")[:80],
+                           refused=bool(_int0(account.store.reload().get("service_chat_archive_refused_at"))),
                            rearchived_count=_int0(account.store.reload().get("service_chat_rearchived_count")))
             else:
                 row["state"] = str(account.store.reload().get("service_chat_archive_state") or "")
@@ -807,6 +810,8 @@ async def _archive_always(rt, keys: list, on: bool) -> dict:
                 line += " - right now: " + (row.get("state") or "not checked")
                 if row.get("action") == "archived":
                     line += ", archived by this check"
+                if row.get("action") == "refused":
+                    line += ", Telegram did not move it into the archive (it stays in the main list, muted and read)"
                 if row.get("error"):
                     line += ", error " + row["error"]
             lines.append(line)
@@ -818,8 +823,10 @@ async def _archive_always(rt, keys: list, on: bool) -> dict:
     out["ok"] = bool(out["accounts"]) and all(row["ok"] for row in out["accounts"])
     if lines:
         rt.store.queue(("KEEP OTP CHAT ARCHIVED: " + ("ON" if on else "OFF") + "\n\n" + "\n".join(lines)
-                        + ("\n\nWhile ON, the account's own official Telegram (777000) chat is archived again "
-                           "automatically whenever it is unarchived. No message is read, forwarded or deleted."
+                        + ("\n\nWhile ON, the bot checks the account's own official Telegram (777000) chat: it is "
+                           "kept muted and marked read, and it is archived again whenever Telegram allows it. "
+                           "Telegram does not archive the official chat, so it normally stays in the main chat "
+                           "list. No message text is read, nothing is forwarded or deleted."
                            if on else "\n\nThe chat was left exactly as it is; nothing was unarchived.")))
     log.info("One-shot keep-archived switch set to %s for %s profile(s)", "ON" if on else "OFF", len(keys))
     return out

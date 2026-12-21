@@ -231,6 +231,8 @@ class OtpForwarder:
     ARCHIVE_CHECK_SECONDS = 60  # v2.66: spacing between folder checks of a keep-archived service chat.
     ARCHIVE_MAX_SECONDS = 900  # v2.66: longest spacing after an archive Telegram did not apply.
     ARCHIVE_SETTLE_SECONDS = 3  # v2.66: pause before the read-back, so the folder change has landed.
+    ARCHIVE_REFUSED_SECONDS = 300  # v2.66.4: spacing of the quiet check after Telegram refused to archive.
+    ARCHIVE_RETRY_SECONDS = 21600  # v2.66.4: how long a refusal is trusted before one new request goes out.
     ARCHIVE_BUDGET = 180  # v2.66: one check (connect + read + re-archive + read-back) can never hang a cycle.
 
     def __init__(self, registry, controller, clock=time.time):
@@ -1259,15 +1261,41 @@ class OtpForwarder:
         except (OSError, SafeError):
             pass
 
+    async def _refused_notice(self, account, data) -> None:
+        """v2.66.4: tell the owner once that Telegram does not move this account's
+        official chat into the archive."""
+        if data.get("service_chat_archive_refused_notified"):
+            return
+        try:
+            label = account.label()
+        except Exception:
+            label = account.key
+        hours = max(1, int(self.ARCHIVE_RETRY_SECONDS) // 3600)
+        try:
+            await _io(account.store.update, service_chat_archive_refused_notified=True)
+            await _io(account.store.queue,
+                      "OTP CHAT STAYS IN THE MAIN LIST\n" + label
+                      + "\n\nTelegram did not move this account's official Telegram (777000) chat into the "
+                      "archive: its answer to the archive request names no folder change. The chat stays in "
+                      "the main chat list. Keep-archived is ON, so the bot keeps the chat muted, marks it "
+                      "read and asks Telegram again every " + str(hours) + " hours. No message text was "
+                      "read, nothing was forwarded or deleted.")
+        except (OSError, SafeError):
+            pass
+
     async def keep_service_chat_archived(self, account, *, force: bool = False) -> dict:
         """v2.66: the owner's per-account switch "keep the OTP chat archived".
 
         While the switch is ON, this account's own official service chat
         (777000) is checked at most once per ARCHIVE_CHECK_SECONDS: Telegram's
         folder for that dialog is read (no message body), and when the chat is
-        found back in the main chat list it is archived again. An account that
-        was never quieted is muted once as well. Nothing else is touched: no
-        message is read, forwarded or deleted, no other chat, no other account.
+        found in the main chat list it is muted (once) and archived again.
+        v2.66.4: when Telegram's own answer to the archive request names no
+        folder change, the chat is reported as "refused" (it stays in the main
+        list), it is kept read, no new request goes out for
+        ARCHIVE_RETRY_SECONDS and the owner is told once. Nothing else is
+        touched: no message text is read, nothing is forwarded or deleted, no
+        other chat, no other account.
 
         Returns small metadata only. An ordinary failure (dead session, flood
         wait, full disk) is recorded and never raised, so it can never stop the
@@ -1287,6 +1315,9 @@ class OtpForwarder:
         misses = self._archive_backoff.get(account.key, 0)
         self._archive_at[account.key] = now + self._archive_interval(misses)
         target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+        refused_at = data.get("service_chat_archive_refused_at")
+        refused_at = refused_at if isinstance(refused_at, int) and not isinstance(refused_at, bool) else 0
+        refusal_holds = refused_at > 0 and abs(now - refused_at) < self.ARCHIVE_RETRY_SECONDS
 
         async def folder(adapter):
             """The chat's folder, plus the row facts when the adapter can read them."""
@@ -1309,35 +1340,56 @@ class OtpForwarder:
                     raise SafeError("The session ID does not match this account.")
                 state, detail, facts = await folder(adapter)
                 action = "none"
+                applied = ""
+                requested = False
+                read_done = False
+                read = getattr(adapter, "read_service_chat", None)
                 if state is False:
-                    # Back in the main chat list: archive it again (idempotent).
+                    # In the main chat list: keep it quiet, and archive it again when allowed.
                     if not data.get("service_chat_quieted"):
                         await asyncio.wait_for(adapter.mute_service_chat(), RPC_TIMEOUT)
-                    applied = await archive(adapter)
-                    await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
-                    state, detail, facts = await folder(adapter)
-                    read = getattr(adapter, "read_service_chat", None)
-                    if state is False and callable(read) and facts.get("unread"):
-                        # Telegram can accept the request and still not move an
-                        # unread chat: read it once (no body is read) and ask again.
-                        await asyncio.wait_for(read(), RPC_TIMEOUT)
+                    if refusal_holds and not force:
+                        # Telegram already refused to move this chat: no new request.
+                        applied = "0"
+                        action = "refused"
+                    else:
+                        requested = True
                         applied = await archive(adapter)
                         await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
                         state, detail, facts = await folder(adapter)
-                    detail = (detail + " applied=" + applied)[:160]
-                    action = "archived"
-                if state is False and action == "archived":
+                        if state is False and applied == "1" and callable(read) and facts.get("unread"):
+                            # Telegram named the move but an unread chat stayed:
+                            # read it once (no body is read) and ask again.
+                            await asyncio.wait_for(read(), RPC_TIMEOUT)
+                            read_done = True
+                            applied = await archive(adapter)
+                            await asyncio.sleep(self.ARCHIVE_SETTLE_SECONDS)
+                            state, detail, facts = await folder(adapter)
+                        action = "refused" if (state is False and applied == "0") else "archived"
+                    if action == "refused" and callable(read) and facts.get("unread"):
+                        # A chat that stays in the main list shows no unread badge
+                        # (no message text is read, nothing is sent or deleted).
+                        await asyncio.wait_for(read(), RPC_TIMEOUT)
+                        read_done = True
+                    detail = (detail + " applied=" + applied + (" read=1" if read_done else ""))[:160]
+                if action == "refused":
+                    self._archive_backoff[account.key] = 0
+                    self._archive_at[account.key] = now + self.ARCHIVE_REFUSED_SECONDS
+                else:
                     # Telegram accepted the request but still shows the main list:
                     # report it as it is and wait longer before the next attempt.
-                    self._archive_backoff[account.key] = min(misses + 1, 8)
-                else:
-                    self._archive_backoff[account.key] = 0
-                self._archive_at[account.key] = now + self._archive_interval(self._archive_backoff[account.key])
+                    self._archive_backoff[account.key] = (min(misses + 1, 8)
+                                                          if state is False and action == "archived" else 0)
+                    self._archive_at[account.key] = now + self._archive_interval(self._archive_backoff[account.key])
                 word = "archived" if state is True else ("main" if state is False else "absent")
                 changes = {"service_chat_archive_state": word,
                            "service_chat_archive_checked_at": now,
                            "service_chat_archive_detail": detail,
                            "service_chat_archive_error": ""}
+                if action == "refused" and requested:
+                    changes["service_chat_archive_refused_at"] = now
+                elif state is True:
+                    changes["service_chat_archive_refused_at"] = 0
                 if action == "archived":
                     count = data.get("service_chat_rearchived_count")
                     count = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
@@ -1351,6 +1403,12 @@ class OtpForwarder:
                     log.info("Service chat was outside the archive for %s; it has been archived again",
                              getattr(account, "key", "?"))
                     await self._rearchive_notice(account)
+                elif action == "refused":
+                    if requested and now - self._archive_log_at.get(account.key, 0) >= 900:
+                        self._archive_log_at[account.key] = now
+                        log.info("Telegram did not archive the service chat of %s (its answer names no folder "
+                                 "change); the chat stays muted and is kept read", getattr(account, "key", "?"))
+                    await self._refused_notice(account, data)
                 elif action == "archived":
                     if now - self._archive_log_at.get(account.key, 0) >= 900:
                         self._archive_log_at[account.key] = now

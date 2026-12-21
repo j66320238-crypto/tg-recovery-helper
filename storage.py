@@ -100,6 +100,8 @@ DEFAULTS: dict[str, Any] = {
     "service_chat_keep_archived": False,
     "service_chat_archive_state": "",
     "service_chat_archive_detail": "",
+    "service_chat_archive_refused_at": 0,
+    "service_chat_archive_refused_notified": False,
     "service_chat_archive_checked_at": 0,
     "service_chat_rearchived_at": 0,
     "service_chat_rearchived_count": 0,
