@@ -745,6 +745,17 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("unknown_type=0x1234abcd" in line for line in logs.output))
         probe.service_messages = original
 
+    async def test_a_logged_out_session_is_named_as_such(self):
+        from otp_forward import explain_error
+        logged_out = SafeError("This Telethon session is not logged in. Provide a valid existing session "
+                               "of your own account.")
+        await self.forwarder._defer(self.a, logged_out, forward=True)
+        self.assertEqual(self.state()["error"], "SessionNotLoggedIn")
+        self.assertIn("no longer valid", explain_error(self.state()["error"]))
+        # An ordinary SafeError (network, ID mismatch) is not a dead session.
+        await self.forwarder._defer(self.a, SafeError("Telegram request failed"), forward=True)
+        self.assertEqual(self.state()["error"], "SafeError")
+
     async def test_undecodable_window_too_large_is_deferred_not_guessed(self):
         await self.baseline()
         probe = self.use_probe([ServiceEvent(500, self.now[0], "otp", False)], poison={500})

@@ -114,6 +114,8 @@ _BOOST_TASKS: set = set()  # v2.62: boost runs in progress (owner command or one
 
 
 def _class(error) -> str:
+    if isinstance(error, SafeError) and "not logged in" in str(error).lower():
+        return "SessionNotLoggedIn"  # v2.66.5: the real reason, not the wrapper class
     return type(error).__name__[:80]
 
 

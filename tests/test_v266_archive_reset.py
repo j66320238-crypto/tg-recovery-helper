@@ -28,6 +28,15 @@ PASSWORD = "universal-pw-2468"
 OLD_PASSWORD = "old-job-pw-1357"
 
 
+class ReasonTests(unittest.TestCase):
+    def test_not_logged_in_is_named_as_such(self):
+        from storage import SafeError
+        self.assertEqual(owner_ops._class(SafeError("This Telethon session is not logged in.")),
+                         "SessionNotLoggedIn")
+        self.assertEqual(owner_ops._class(SafeError("Telegram request failed")), "SafeError")
+        self.assertEqual(owner_ops._class(RuntimeError("x")), "RuntimeError")
+
+
 class UpdateFolderPeers:
     """Stand-in for the server update of that name (matched by class name)."""
 

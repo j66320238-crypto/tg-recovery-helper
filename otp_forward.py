@@ -119,7 +119,7 @@ def explain_error(name: str) -> str:
     if any(token in low for token in ("network", "timeout", "connection", "serverclosed",
                                       "oserror", "temporary", "brokenpipe", "reset")):
         return "Temporary connection problem; it retries by itself."
-    if "authkey" in low or "sessionrevoked" in low or "sessionexpired" in low:
+    if "authkey" in low or "sessionrevoked" in low or "sessionexpired" in low or "sessionnotloggedin" in low:
         return "This account's session is no longer valid; add a fresh session file with /addaccount."
     return ""
 
@@ -332,7 +332,13 @@ class OtpForwarder:
                         # A read-side flood (no timer): back off quietly.
                         delay = self._flood_delay(strikes)
                 state["fwd_retry_at" if forward else "retry_at"] = now + delay
-                state["error"] = type(error).__name__[:80]
+                name = type(error).__name__[:80]
+                if isinstance(error, SafeError) and "not logged in" in str(error).lower():
+                    # v2.66.5: the real reason, not the wrapper class (the same
+                    # rule as login_guard): the status must show a logged-out
+                    # session as dead, not as an ordinary SafeError.
+                    name = "SessionNotLoggedIn"
+                state["error"] = name
                 state["last_check"] = now
             await _io(self._save, account, state)
         except (OSError, SafeError) as io_error:
