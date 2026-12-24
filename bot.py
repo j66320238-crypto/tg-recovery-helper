@@ -51,7 +51,7 @@ from device_reset import DeviceResetService, confirm_screen
 import phone_change
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.68"
+VERSION = "2.68.1"
 AUDIT_TIMEOUT = 120            # v2.62: one account's reset check, including the wait for its own lock
 RESET_MONITOR_MIN = 3600       # v2.62: never poll faster than hourly
 RESET_MONITOR_MAX = 21600      # v2.62: never wait longer than six hours between two passes
@@ -1199,8 +1199,8 @@ async def changenumber_action(update, context, key=None):
     except SafeError as error:
         await _phone_reply(update, context, str(error) + " Nothing was sent to Telegram.", edit=True)
         return
-    if state["status"] == "code_sent" and state["code_hash"]:
-        left = max(0, int(state["expires_at"]) - int(time.time()))
+    if state["status"] == "code_sent" and state["code_hash"] and int(state["expires_at"]) > int(time.time()):
+        left = int(state["expires_at"]) - int(time.time())
         context.user_data.update(flow="phone_code", phone_account=account.key, phone_created=int(time.time()))
         await _phone_reply(update, context,
             "A CODE REQUEST IS ALREADY PENDING FOR THIS ACCOUNT\n" + account.label() +
@@ -1211,9 +1211,11 @@ async def changenumber_action(update, context, key=None):
             "/cancel stops input.",
             phone_keyboard("code"), edit=True)
         return
+    expired = state["status"] == "code_sent" and int(state["expires_at"]) <= int(time.time())
     context.user_data.update(flow="phone_new", phone_account=account.key, phone_created=int(time.time()))
     await _phone_reply(update, context,
         "CHANGE THIS ACCOUNT'S PHONE NUMBER\n" + account.label() +
+        ("\n\nThe previous code request has expired; the number was NOT changed." if expired else "") +
         "\n\nSend the NEW number with its country code, for example +919876543210. Nothing is sent to Telegram until "
         "you confirm after typing. The number changes only when the code Telegram sends to the NEW number is "
         "confirmed. No session is logged out. /cancel stops input.",
@@ -1282,89 +1284,6 @@ async def _phone_input(update, context, rt, step: str, text: str):
     await _phone_reply(update, context, "CODE NOT ACCEPTED\n\n" + phone_change.explain(out) +
                        " The account's number was NOT changed." +
                        ((" " + str(left) + " attempt(s) left for this code.") if left else ""), phone_keyboard("code"))
-
-
-async def _cb_changenumber(update, context, rt):
-    await changenumber_action(update, context)
-
-
-async def _cb_phone(update, context, rt):
-    action = (update.callback_query.data or "")[len("phone:"):]
-    if action == "stop":
-        clear_draft(context)
-        await _phone_reply(update, context, "Number-change input stopped. Nothing was sent to Telegram. A code request "
-                                            "that was already sent stays pending until it expires; /changenumber continues it.",
-                           edit=True)
-        return
-    if not phone_binding(context):
-        clear_draft(context)
-        await _phone_reply(update, context, "This number-change step expired or the selected account changed. Nothing "
-                                            "was sent. Run /changenumber on the intended account.", edit=True)
-        return
-    account = rt.current
-    if action == "send":
-        draft = context.user_data.get("draft")
-        if (not isinstance(draft, dict) or draft.get("account_key") != account.key
-                or context.user_data.get("flow") != "phone_confirm"):
-            clear_draft(context)
-            await _phone_reply(update, context, "This number-change step expired. Nothing was sent. Run /changenumber again.",
-                               edit=True)
-            return
-        try:
-            new_phone = rt.vault.open(str(draft.get("new_phone") or ""))
-        except SafeError:
-            clear_draft(context)
-            await _phone_reply(update, context, "This number-change step could not be opened. Nothing was sent. Run "
-                                                "/changenumber again.", edit=True)
-            return
-        out = await phone_change.request_code(rt, account.key, new_phone, confirm=True)
-        if out.get("ok"):
-            context.user_data.update(flow="phone_code", phone_created=int(time.time()), draft={})
-            await _phone_reply(update, context, _phone_sent_text(account, new_phone[-4:], out), phone_keyboard("code"), edit=True)
-            return
-        if out.get("error") == "AlreadyPending":
-            context.user_data.update(flow="phone_code", phone_created=int(time.time()), draft={})
-            await _phone_reply(update, context,
-                "A CODE REQUEST IS ALREADY PENDING FOR THIS ACCOUNT\nNew number: ending " +
-                (pending_phone_tail(rt, account) or "????") +
-                ".\n\nEnter the code Telegram sent to that number, or drop the request. Nothing was sent again.",
-                phone_keyboard("code"), edit=True)
-            return
-        clear_draft(context)
-        await _phone_reply(update, context, "NUMBER CHANGE NOT STARTED\n\n" + phone_change.explain(out) +
-                           " The account's number was NOT changed.", edit=True)
-        return
-    if action == "resend":
-        out = await phone_change.resend_code(rt, account.key, confirm=True)
-        if out.get("ok"):
-            context.user_data.update(flow="phone_code", phone_created=int(time.time()))
-            await _phone_reply(update, context,
-                "CODE SENT AGAIN\n" + account.label() + ": Telegram sent a new code to the NEW number. Delivery: " +
-                phone_delivery(out.get("code_type")) + ".\n\nEnter the NEW code here within 15 minutes; the previous "
-                "code no longer works. It is deleted from this chat best-effort and never stored. /cancel stops input.",
-                phone_keyboard("code"), edit=True)
-            return
-        if out.get("error") == "NoPendingRequest":
-            clear_draft(context)
-            await _phone_reply(update, context, "There is no pending code request for this account. The number was NOT "
-                                                "changed. Run /changenumber to start again.", edit=True)
-            return
-        await _phone_reply(update, context, "CODE NOT SENT AGAIN\n\n" + phone_change.explain(out) +
-                           " The account's number was NOT changed. A code that was already sent is unchanged.",
-                           phone_keyboard("code"), edit=True)
-        return
-    if action == "drop":
-        out = await phone_change.cancel_pending(rt, account.key)
-        clear_draft(context)
-        if out.get("ok"):
-            await _phone_reply(update, context, "PENDING REQUEST DROPPED\n" + account.label() + ": the account's number "
-                                                "was NOT changed and no Telegram request was made. A code Telegram already "
-                                                "sent can no longer be confirmed through this bot.", edit=True)
-        else:
-            await _phone_reply(update, context, "There is no pending code request for this account. The number was NOT "
-                                                "changed.", edit=True)
-        return
-    await _phone_reply(update, context, "This button is no longer valid. Choose a menu action.", edit=True)
 
 
 async def account_option(update, context, key, action):
@@ -2738,10 +2657,11 @@ async def _cb_phone(update, context, rt):
                 "code no longer works. It is deleted from this chat best-effort and never stored. /cancel stops input.",
                 phone_keyboard("code"), edit=True)
             return
-        if out.get("error") == "NoPendingRequest":
+        if out.get("error") in ("NoPendingRequest", "PhoneCodeExpiredError", "PhoneCodeHashEmptyError"):
             clear_draft(context)
-            await _phone_reply(update, context, "There is no pending code request for this account. The number was NOT "
-                                                "changed. Run /changenumber to start again.", edit=True)
+            await _phone_reply(update, context, "There is no live code request for this account (" +
+                                                ("it expired at Telegram. " if out.get("error") != "NoPendingRequest" else "") +
+                                                "The number was NOT changed. Run /changenumber to send a new code.", edit=True)
             return
         await _phone_reply(update, context, "CODE NOT SENT AGAIN\n\n" + phone_change.explain(out) +
                            " The account's number was NOT changed. A code that was already sent is unchanged.",

@@ -266,6 +266,30 @@ class GuidedFlowTests(Base):
         self.assertIn("NUMBER CHANGED", text_of(coded))
         self.assertEqual(self.saved()["owner_phone"], NEW)
 
+    async def test_an_expired_pending_request_is_not_continued(self):
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True))["ok"])
+        state = self.state()
+        state["expires_at"] = int(time.time()) - 1
+        self.a.store.update(**{phone_change.STATE_KEY: state})
+        upd = update()
+        await bot.changenumber_command(upd, self.ctx)
+        self.assertEqual(self.ctx.user_data["flow"], "phone_new")
+        self.assertIn("previous code request has expired", text_of(upd))
+        self.assertEqual(self.adapter.names(), ["SendChangePhoneCodeRequest"])  # nothing was sent again
+
+    async def test_a_resend_of_a_dead_code_closes_the_step(self):
+        self.attach(FakeAdapter(created_at=self.now - 30 * 86400,
+                                resend=[errors.PhoneCodeExpiredError(request=None)]))
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True))["ok"])
+        await bot.changenumber_command(update(), self.ctx)
+        self.assertEqual(self.ctx.user_data["flow"], "phone_code")
+        again = update(action="phone:resend")
+        await bot.callback(again, self.ctx)
+        self.assertIn("expired at Telegram", edits_of(again)[0])
+        self.assertNotIn("flow", self.ctx.user_data)
+        self.assertEqual(self.state()["status"], "failed")
+        self.assertEqual(self.saved()["owner_phone"], OLD)
+
     async def test_send_again_and_drop(self):
         adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
                                           resend=[sent_code("hash-2")]))
@@ -359,7 +383,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("changenumber", {b.callback_data for row in bot.menu().inline_keyboard for b in row})
         self.assertIn("changenumber", bot.EXACT_CALLBACKS)
         self.assertTrue(any(prefix == "phone:" for prefix, _ in bot.PREFIX_CALLBACKS))
-        self.assertEqual(bot.VERSION, "2.68")
+        self.assertEqual(bot.VERSION, "2.68.1")
         self.assertIn("changenumber", inspect.getsource(bot.main))
         self.assertIn("phone_account", inspect.getsource(bot.clear_draft))
 
