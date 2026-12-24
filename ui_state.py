@@ -14,6 +14,7 @@ KEYS = frozenset({
     "cancel_nonce", "cancel_account", "remove_nonce", "remove_account",
     "upload_nonce", "upload_account", "upload_until",
     "email_account", "email_nonce", "email_created",
+    "phone_account", "phone_created",
 })
 
 

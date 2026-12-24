@@ -308,6 +308,9 @@ def _reason(out: dict) -> str:
                                                      if out.get("flood_wait_s") else "") + ".")
     if error == "PhoneCodeInvalidError":
         return "Telegram did not accept that code."
+    if error == "InvalidCode":
+        return ("That is not a code. Enter the code exactly as Telegram sent it (digits, or one word for a Premium "
+                "word code).")
     if error == "PhoneCodeExpiredError":
         return "The code expired at Telegram. Request a new code."
     if error == "PhoneCodeHashEmptyError":
@@ -321,6 +324,11 @@ def _reason(out: dict) -> str:
     if out.get("detail"):
         text += " " + str(out["detail"])
     return text
+
+
+def explain(out: dict) -> str:
+    """One plain sentence for the owner: why a step did not complete."""
+    return _reason(out)
 
 
 def _not_started(rt, out: dict, label: str) -> dict:
