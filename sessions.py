@@ -1841,12 +1841,21 @@ class SessionManager:
         cleaned = re.sub(r"[\s()-]", "", entered.strip())
         if not re.fullmatch(r"\+[1-9]\d{6,14}", cleaned):
             raise SafeError("Enter a full phone number with country code, such as +919876543210.")
-        await self.ensure()
-        actual = phone_digits(getattr(self.me, "phone", "") or getattr(self.me, "phone_number", ""))
+        adapter = await self.ensure()
+        me = self.me
+        # v2.69: compare with the LIVE account. The copy cached at connect time is stale
+        # when the number was changed in the official app while this session stayed connected.
+        try:
+            fresh = await asyncio.wait_for(adapter.client.get_me(), 30)
+            if fresh is not None and int(getattr(fresh, "id", 0) or 0) == int(getattr(me, "id", 0) or 0):
+                me = self.me = fresh
+        except Exception as error:
+            log.warning("Live account read for verification failed (%s); the cached copy is used", type(error).__name__)
+        actual = phone_digits(getattr(me, "phone", "") or getattr(me, "phone_number", ""))
         if not actual or actual != phone_digits(cleaned):
             raise SafeError("Phone mismatch. This session does not match the phone number you entered. No reset was requested.")
         self.store.update(owner_phone="+" + actual, detected_phone="+" + actual, registered=True,
-                          account_user_id=int(self.me.id), detected_user_id=int(self.me.id))
+                          account_user_id=int(me.id), detected_user_id=int(me.id))
 
     async def close(self):
         if self.adapter:

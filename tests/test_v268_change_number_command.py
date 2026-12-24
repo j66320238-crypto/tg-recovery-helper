@@ -383,7 +383,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("changenumber", {b.callback_data for row in bot.menu().inline_keyboard for b in row})
         self.assertIn("changenumber", bot.EXACT_CALLBACKS)
         self.assertTrue(any(prefix == "phone:" for prefix, _ in bot.PREFIX_CALLBACKS))
-        self.assertEqual(bot.VERSION, "2.68.1")
+        self.assertEqual(bot.VERSION, "2.69")
         self.assertIn("changenumber", inspect.getsource(bot.main))
         self.assertIn("phone_account", inspect.getsource(bot.clear_draft))
 
