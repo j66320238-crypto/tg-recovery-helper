@@ -19,7 +19,13 @@ There is no other password step and no way around it:
     email or its ~7-day reset, never a bypass.
 
 The request step never changes anything: the number changes only when
-account.changePhone accepts the code. After that the bot saves the number
+account.changePhone accepts the code. Telegram decides HOW the code is
+delivered: when the account has other live sessions it sends the code to the
+Telegram app on those devices (auth.sentCodeTypeApp) and offers SMS as the
+next type. The official app then asks for the next delivery from its shared
+code view with auth.resendCode(phone_number, phone_code_hash)
+(LoginActivitySmsView.resendCode, used for the change-number flow too);
+resend_code sends exactly that request and nothing else. After that the bot saves the number
 Telegram itself reports, so the phone-tail guard of every later op keeps
 working. Nothing else is touched: no logout, no other device, no other
 account, no password change, no reset job.
@@ -53,6 +59,9 @@ _WORD = re.compile(r"[A-Za-z0-9_]{0,80}\Z")
 _TAIL = re.compile(r"\d{0,4}\Z")
 _PHONE = re.compile(r"\+[1-9]\d{6,14}\Z")
 _CODE = re.compile(r"\d{4,8}\Z")
+# Telegram Premium can deliver the code as ONE word inside a longer SMS.
+_WORD_CODE = re.compile(r"[A-Za-z][A-Za-z'\-]{2,31}\Z")
+_WORD_TYPES = ("SentCodeTypeSmsWord", "SentCodeTypeSmsPhrase")
 # A confirmation failure after which a new code must be requested.
 _FINAL = frozenset({"PhoneCodeExpiredError", "PhoneCodeHashEmptyError", "PhoneNumberOccupiedError",
                     "PhoneNumberInvalidError", "PasswordStillRequired"})
@@ -91,6 +100,17 @@ def normalize_phone(text) -> str:
     if not _PHONE.fullmatch(cleaned):
         raise SafeError("Enter the new number with its country code, such as +919876543210.")
     return cleaned
+
+
+def _clean_code(code) -> tuple:
+    """(is_word, text). Digits are accepted as typed; a word only for a word code."""
+    text = str(code or "").strip()
+    digits = re.sub(r"[\s\-]", "", text)
+    if _CODE.fullmatch(digits):
+        return False, digits
+    if _WORD_CODE.fullmatch(text):
+        return True, text
+    return False, ""
 
 
 def phone_change_state(data) -> dict:
@@ -168,6 +188,13 @@ async def _change_phone(adapter, phone: str, code_hash: str, code: str):
     from telethon import functions
     return await call_once(adapter, adapter.client, functions.account.ChangePhoneRequest(
         phone_number=phone, phone_code_hash=code_hash, phone_code=code))
+
+
+async def _resend(adapter, phone: str, code_hash: str):
+    """auth.resendCode: the official app's own "resend code" request for a pending code."""
+    from telethon import functions
+    return await call_once(adapter, adapter.client, functions.auth.ResendCodeRequest(
+        phone_number=phone, phone_code_hash=code_hash))
 
 
 async def _fresh_self(adapter):
@@ -283,6 +310,10 @@ def _reason(out: dict) -> str:
         return "Telegram did not accept that code."
     if error == "PhoneCodeExpiredError":
         return "The code expired at Telegram. Request a new code."
+    if error == "PhoneCodeHashEmptyError":
+        return "The pending code request is no longer valid at Telegram. Request a new code."
+    if error == "SendCodeUnavailableError":
+        return "Telegram has no other way to deliver this code right now."
     if error == "PasswordStillRequired":
         return ("Telegram still requires the 2FA cloud password after the saved universal password passed "
                 "its check.")
@@ -309,6 +340,15 @@ def _not_confirmed(rt, out: dict, label: str, state: dict) -> dict:
         text += " " + (str(left) + " attempt(s) left for this code." if left else "Request a new code.")
     try:
         rt.store.queue("PHONE NUMBER CHANGE NOT CONFIRMED\n\n" + label + ": " + text)
+    except Exception:
+        pass
+    return out
+
+
+def _not_resent(rt, out: dict, label: str) -> dict:
+    try:
+        rt.store.queue("PHONE NUMBER CHANGE - CODE NOT SENT AGAIN\n\n" + label + ": " + _reason(out)
+                       + " The account's number was NOT changed.")
     except Exception:
         pass
     return out
@@ -449,14 +489,105 @@ async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool
     return out
 
 
+async def resend_code(rt, key: str, *, confirm) -> dict:
+    """Ask Telegram to send the pending code again (the official app's own "resend code" request).
+
+    Read-only for the account: the number changes only in confirm_code."""
+    out = {"op": "change_phone_resend", "key": key, "ok": False, "resent": False}
+    if not _KEY.fullmatch(key):
+        out["error"] = "InvalidKey"  # never fall back to whichever account is selected
+        return out
+    if confirm is not True:
+        out["error"] = "ConfirmRequired"
+        return out
+    try:
+        account = rt.registry.get(key)
+    except Exception as error:
+        out["error"] = _class(error)
+        return out
+    label = key
+    stage = "session"
+    try:
+        label = account.label()
+        async with account.engine.lock:  # this account's forwarder waits; every other account is free
+            data = account.store.reload()
+            if not data.get("session_name"):
+                out["error"] = "NoSession"
+                return _not_resent(rt, out, label)
+            state = phone_change_state(data)
+            now = int(time.time())
+            if state["status"] != "code_sent" or not state["code_hash"] or not state["new_phone"]:
+                out["error"] = "NoPendingRequest"
+                return _not_resent(rt, out, label)
+            try:
+                new_phone = rt.vault.open(state["new_phone"])
+                code_hash = rt.vault.open(state["code_hash"])
+            except SafeError:
+                out["error"] = "PendingUnreadable"
+                return _not_resent(rt, out, label)
+            adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+            me = account.sessions.me
+            live = _digits_of(me)
+            out["phone_tail"] = live[-4:]
+            target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
+            if not me or not target or int(getattr(me, "id", 0) or 0) != target:
+                out["error"] = "SessionMismatch"  # never act on another account's session
+                return _not_resent(rt, out, label)
+            if not live or live[-4:] != _saved_digits(data)[-4:]:
+                out["error"] = "PhoneMismatch"  # never act on another account's session
+                return _not_resent(rt, out, label)
+            if getattr(adapter, "client", None) is None or getattr(adapter, "library", "") != "telethon":
+                out["error"] = "UnsupportedLibrary"
+                return _not_resent(rt, out, label)
+            out["previous_type"] = state["code_type"]
+            stage = "resend"
+            try:
+                sent = await _resend(adapter, new_phone, code_hash)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if _class(error) in ("PhoneCodeExpiredError", "PhoneCodeHashEmptyError"):
+                    # Telegram no longer has this request: a new code must be requested.
+                    state.update(status="failed", last_error=_class(error), new_phone="", code_hash="")
+                    account.store.update(**{STATE_KEY: state})
+                raise
+            if type(sent).__name__ != "SentCode" or not str(getattr(sent, "phone_code_hash", "") or ""):
+                out["error"] = "UnexpectedCodeType"  # never store a request Telegram did not describe
+                return _not_resent(rt, out, label)
+            state.update(code_hash=rt.vault.seal(str(sent.phone_code_hash)),
+                         code_type=type(getattr(sent, "type", None)).__name__[:80],
+                         next_type=(type(sent.next_type).__name__[:80]
+                                    if getattr(sent, "next_type", None) is not None else ""),
+                         requested_at=now, expires_at=now + PENDING_TTL, attempts=0, last_error="")
+            account.store.update(**{STATE_KEY: state})
+            out.update(ok=True, resent=True, code_type=state["code_type"], next_type=state["next_type"],
+                       expires_at=state["expires_at"])
+            rt.store.queue(
+                "PHONE NUMBER CHANGE - CODE SENT AGAIN\n\n" + label + ": Telegram sent a new confirmation "
+                "code to the NEW number (ending " + new_phone[-4:] + "). Delivery: " + state["code_type"]
+                + ". The number is NOT changed yet - it changes only when that code is confirmed. "
+                "Confirm the code within 15 minutes.")
+            log.info("Phone-change code sent again for one account (delivery %s)", state["code_type"])
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        out["error"] = _class(error)
+        out["stage"] = stage
+        if isinstance(error, SafeError):
+            out["detail"] = _one_line(str(error))
+        _flood(out, error)
+        return _not_resent(rt, out, label)
+    return out
+
+
 async def confirm_code(rt, key: str, code) -> dict:
     """Step 2: confirm the code. This is the only step that changes the number."""
     out = {"op": "change_phone_confirm", "key": key, "ok": False, "changed": False}
     if not _KEY.fullmatch(key):
         out["error"] = "InvalidKey"  # never fall back to whichever account is selected
         return out
-    cleaned = re.sub(r"[\s\-]", "", str(code or "").strip())
-    if not _CODE.fullmatch(cleaned):
+    is_word, cleaned = _clean_code(code)
+    if not cleaned:
         out["error"] = "InvalidCode"
         return out
     try:
@@ -488,6 +619,9 @@ async def confirm_code(rt, key: str, code) -> dict:
                 account.store.update(**{STATE_KEY: state})
                 out["error"] = "TooManyAttempts"
                 return _not_confirmed(rt, out, label, state)
+            if is_word and state["code_type"] not in _WORD_TYPES:
+                out["error"] = "InvalidCode"  # this request's code is digits; nothing is sent
+                return out
             try:
                 new_phone = rt.vault.open(state["new_phone"])
                 code_hash = rt.vault.open(state["code_hash"])

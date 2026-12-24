@@ -87,7 +87,10 @@ Telegram to send the confirmation code to a NEW number
 (`"phone": "+<country><number>", "confirm": true`); the number itself is NOT
 changed by this step. `change_phone_confirm` confirms that code
 (`"code": "<digits>"`) - the only step that changes the number - and then saves
-the number Telegram reports. `change_phone_cancel` drops a pending code request
+the number Telegram reports. `change_phone_resend` asks Telegram to send a
+pending code again (`"confirm": true`) the way the official app does, when the
+first delivery went to the Telegram app on the account's other devices instead
+of the new number. `change_phone_cancel` drops a pending code request
 without any Telegram request. The code is delivered to the NEW number only. When
 the account has a 2FA cloud password Telegram demands it at the request step;
 the bot then checks the SAVED universal password (`"use_saved_password": false`
@@ -110,7 +113,8 @@ import time
 from accounts import PROFILE_KEY
 from login_guard import guard_state
 from phone_change import (cancel_pending as _phone_cancel, confirm_code as _phone_confirm,
-                          request_code as _phone_request, status as _phone_status)
+                          request_code as _phone_request, resend_code as _phone_resend,
+                          status as _phone_status)
 from sessions import call_once, folder_word, phone_digits
 from storage import SafeError
 
@@ -1094,6 +1098,8 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _phone_request(rt, str(op.get("key") or ""), str(op.get("phone") or ""),
                                                confirm=op.get("confirm"),
                                                use_saved_password=op.get("use_saved_password") is not False))
+        elif kind == "change_phone_resend":
+            results.append(await _phone_resend(rt, str(op.get("key") or ""), confirm=op.get("confirm")))
         elif kind == "change_phone_confirm":
             results.append(await _phone_confirm(rt, str(op.get("key") or ""), str(op.get("code") or "")))
         elif kind == "change_phone_status":

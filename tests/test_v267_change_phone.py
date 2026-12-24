@@ -33,6 +33,18 @@ def sent_code(hash_value="hash-1"):
                                next_type=types.auth.CodeTypeCall(), timeout=60)
 
 
+def app_code(hash_value="hash-1"):
+    """Telegram sent the code to the Telegram app on the account's other devices."""
+    return types.auth.SentCode(type=types.auth.SentCodeTypeApp(length=5), phone_code_hash=hash_value,
+                               next_type=types.auth.CodeTypeSms(), timeout=0)
+
+
+def word_code(hash_value="hash-1"):
+    """Telegram Premium can send the code as one word inside a longer SMS."""
+    return types.auth.SentCode(type=types.auth.SentCodeTypeSmsWord(beginning="Telegram code:"),
+                               phone_code_hash=hash_value, next_type=None, timeout=60)
+
+
 def user(phone="919876543210", uid=UID):
     return types.User(id=uid, phone=phone, first_name="Owner")
 
@@ -69,12 +81,13 @@ class FakeAdapter:
     library = "telethon"
 
     def __init__(self, *, created_at, has_password=False, send=None, confirm=None, fresh=None, password_ok=True,
-                 check=None):
+                 check=None, resend=None):
         self.client = FakeClient(self)
         self.created_at = created_at
         self.has_password = has_password
         self.send_results = list(send) if send is not None else [sent_code()]
         self.confirm_results = list(confirm or [])
+        self.resend_results = list(resend or [])
         self.fresh = fresh
         self.password_ok = password_ok
         self.check_results = list(check or [])
@@ -92,6 +105,10 @@ class FakeAdapter:
             if not self.confirm_results:
                 raise AssertionError("unexpected confirmation")
             item = self.confirm_results.pop(0)
+        elif name == "ResendCodeRequest":
+            if not self.resend_results:
+                raise AssertionError("unexpected resend")
+            item = self.resend_results.pop(0)
         elif name == "GetUsersRequest":
             return [] if self.fresh is None else [self.fresh]
         else:
@@ -382,6 +399,22 @@ class ConfirmTests(Base):
         self.assertEqual(out["error"], "InvalidKey")
         self.assertEqual(adapter.requests, [])
 
+    async def test_a_word_code_is_accepted_only_when_telegram_sent_a_word(self):
+        adapter = await self.pending(send=[word_code()], confirm=[user()])
+        out = await phone_change.confirm_code(self.rt, self.a.key, "12a45")
+        self.assertEqual(out["error"], "InvalidCode")
+        out = await phone_change.confirm_code(self.rt, self.a.key, " Cactus ")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(adapter.requests[-1].phone_code, "Cactus")
+        self.assertEqual(self.state()["attempts"], 1)
+        # a word is never tried for a digits code (the account now has the new number)
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400), phone="919876543210")
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, OLD, confirm=True))["ok"])
+        out = await phone_change.confirm_code(self.rt, self.a.key, "cactus")
+        self.assertEqual(out["error"], "InvalidCode")
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+        self.assertEqual(self.state()["attempts"], 0)
+
     async def test_an_answer_that_still_shows_the_old_number_is_never_saved(self):
         await self.pending(confirm=[user(phone="911234567890")])
         out = await phone_change.confirm_code(self.rt, self.a.key, "12345")
@@ -435,6 +468,68 @@ class ConfirmTests(Base):
         self.assertEqual(out["error"], "PhoneMismatch")
         self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
         self.assertEqual(self.state()["attempts"], 0)
+
+
+class ResendTests(Base):
+    async def test_the_pending_code_is_sent_again_the_way_the_official_app_does(self):
+        adapter = await self.pending(send=[app_code("hash-1")], resend=[sent_code("hash-2")])
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual((out["ok"], out["resent"], out["previous_type"], out["code_type"], out["next_type"]),
+                         (True, True, "SentCodeTypeApp", "SentCodeTypeSms", "CodeTypeCall"))
+        request = adapter.requests[-1]
+        self.assertEqual(type(request).__name__, "ResendCodeRequest")
+        self.assertEqual((request.phone_number, request.phone_code_hash), (NEW, "hash-1"))
+        state = self.state()
+        self.assertEqual((state["status"], state["code_type"], state["attempts"], state["last_error"]),
+                         ("code_sent", "SentCodeTypeSms", 0, ""))
+        self.assertEqual(self.rt.vault.open(state["code_hash"]), "hash-2")
+        self.assertEqual(self.saved()["owner_phone"], OLD)  # this step never changes the number
+        self.assertGreater(out["expires_at"], int(time.time()))
+        self.assertTrue(any("PHONE NUMBER CHANGE - CODE SENT AGAIN" in n for n in self.notices()))
+        self.assertFalse(any(NEW in n for n in self.notices()))
+        # only the new code confirms the number
+        self.attach(FakeAdapter(created_at=self.now - 30 * 86400, confirm=[user()]))
+        self.assertTrue((await phone_change.confirm_code(self.rt, self.a.key, "12345"))["ok"])
+        self.assertEqual(self.saved()["owner_phone"], NEW)
+
+    async def test_nothing_is_sent_without_a_pending_request_or_the_owners_confirmation(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400))
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual((out["ok"], out["resent"], out["error"]), (False, False, "NoPendingRequest"))
+        self.assertEqual(adapter.requests, [])
+        adapter = await self.pending(resend=[sent_code("hash-2")])
+        for confirm in (False, "yes"):
+            with self.subTest(confirm=confirm):
+                out = await phone_change.resend_code(self.rt, self.a.key, confirm=confirm)
+                self.assertEqual(out["error"], "ConfirmRequired")
+        out = await phone_change.resend_code(self.rt, "not-a-key", confirm=True)
+        self.assertEqual(out["error"], "InvalidKey")
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+        self.assertEqual(self.rt.vault.open(self.state()["code_hash"]), "hash-1")
+
+    async def test_a_resend_is_refused_for_another_accounts_session(self):
+        adapter = await self.pending(resend=[sent_code("hash-2")])
+        self.a.sessions.me = NS(id=UID, phone="919999999999")
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual(out["error"], "PhoneMismatch")
+        self.a.sessions.me = NS(id=8888, phone="911234567890")
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual(out["error"], "SessionMismatch")
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+        self.assertEqual(self.rt.vault.open(self.state()["code_hash"]), "hash-1")
+
+    async def test_a_dead_pending_code_closes_the_request(self):
+        adapter = await self.pending(resend=[errors.PhoneCodeExpiredError(request=None)])
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual((out["ok"], out["resent"], out["error"], out["stage"]),
+                         (False, False, "PhoneCodeExpiredError", "resend"))
+        state = self.state()
+        self.assertEqual((state["status"], state["new_phone"], state["code_hash"]), ("failed", "", ""))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
+        self.assertTrue(any("CODE NOT SENT AGAIN" in n and "expired" in n for n in self.notices()))
+        # a new request is possible again
+        self.attach(FakeAdapter(created_at=self.now - 30 * 86400))
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True))["ok"])
 
 
 class CancelAndStatusTests(Base):
@@ -498,6 +593,16 @@ class OneShotTests(Base):
         self.assertNotIn("12345", values)  # the code is never written to state
         self.assertNotIn(NEW, values)
         self.assertNotIn("919876543210", values)
+
+    async def test_the_resend_runs_as_a_one_shot(self):
+        adapter = await self.pending(send=[app_code("hash-1")], resend=[sent_code("hash-2")])
+        results = await self.run_ops({"id": "t267e", "ops": [
+            {"op": "change_phone_resend", "key": self.a.key, "confirm": True},
+            {"op": "change_phone_resend", "key": "../etc", "confirm": True}]})
+        self.assertEqual([(row["op"], row["ok"]) for row in results],
+                         [("change_phone_resend", True), ("change_phone_resend", False)])
+        self.assertEqual(results[1]["error"], "InvalidKey")
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
 
     async def test_the_one_shot_can_forbid_the_saved_password_and_refuses_unknown_keys(self):
         adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, has_password=True,
