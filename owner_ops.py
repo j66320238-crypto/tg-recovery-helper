@@ -79,6 +79,19 @@ has no active reset while 2FA is still ON (it was cancelled outside the bot) -
 or when no job is waiting; the stale job is then closed with the engine's own
 cancel and a new reset is requested. An active reset, a cooldown, 2FA OFF or an
 account that cannot be read is reported and left exactly as it was.
+`change_phone_status` is read-only: for ONE profile named by its exact key it
+reports whether a number change is possible right now (live session, the
+session's age against Telegram's 24-hour minimum, 2FA on/off, whether a
+universal password is saved) and what is pending. `change_phone_request` asks
+Telegram to send the confirmation code to a NEW number
+(`"phone": "+<country><number>", "confirm": true`); the number itself is NOT
+changed by this step. `change_phone_confirm` confirms that code
+(`"code": "<digits>"`) - the only step that changes the number - and then saves
+the number Telegram reports. `change_phone_cancel` drops a pending code request
+without any Telegram request. The code is delivered to the NEW number only. When
+the account has a 2FA cloud password Telegram demands it at the request step;
+the bot then checks the SAVED universal password (`"use_saved_password": false`
+forbids that) - there is no way around the password.
 
 Every op is recorded under its `id` in the controller state, so the same env
 value on a later boot can never repeat a password attempt. The password is
@@ -96,6 +109,8 @@ import time
 
 from accounts import PROFILE_KEY
 from login_guard import guard_state
+from phone_change import (cancel_pending as _phone_cancel, confirm_code as _phone_confirm,
+                          request_code as _phone_request, status as _phone_status)
 from sessions import call_once, folder_word, phone_digits
 from storage import SafeError
 
@@ -1075,6 +1090,16 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _archive_probe(rt, keys))
         elif kind == "reset_start":
             results.append(await _reset_start(rt, str(op.get("key") or ""), op.get("confirm")))
+        elif kind == "change_phone_request":
+            results.append(await _phone_request(rt, str(op.get("key") or ""), str(op.get("phone") or ""),
+                                               confirm=op.get("confirm"),
+                                               use_saved_password=op.get("use_saved_password") is not False))
+        elif kind == "change_phone_confirm":
+            results.append(await _phone_confirm(rt, str(op.get("key") or ""), str(op.get("code") or "")))
+        elif kind == "change_phone_status":
+            results.append(await _phone_status(rt, str(op.get("key") or "")))
+        elif kind == "change_phone_cancel":
+            results.append(await _phone_cancel(rt, str(op.get("key") or "")))
         else:
             results.append({"op": kind[:20], "error": "UnknownOp"})
     record[op_id] = {"at": int(time.time()), "results": results,

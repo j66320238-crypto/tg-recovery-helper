@@ -73,6 +73,9 @@ DEFAULTS: dict[str, Any] = {
     "bot_session_logout_at": 0,
     # v2.56: owner button "End other devices" and its automatic retry.
     "device_reset_state": {},
+    # v2.67: a pending phone-number change (the new number and Telegram's
+    # phone_code_hash are sealed; the number changes only on confirmation).
+    "phone_change_state": {},
     "reset_status": "idle",
     "reset_started_at": 0,
     "reset_until_date": 0,

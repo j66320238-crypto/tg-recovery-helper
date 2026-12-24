@@ -40,7 +40,7 @@ ACCOUNT_FIELDS = (
     "service_chat_archive_refused_notified",
     "service_chat_rearchived_at", "service_chat_rearchived_count", "service_chat_archive_error",
     "protection_lock_enabled", "protection_generation", "protection_state",
-    "email_info", "login_email_change", "password_action", "device_reset_state",
+    "email_info", "login_email_change", "password_action", "device_reset_state", "phone_change_state",
 )
 
 
