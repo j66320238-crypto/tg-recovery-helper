@@ -678,8 +678,9 @@ class SmsOnlyTests(Base):
     async def test_the_owner_can_keep_the_first_delivery(self):
         adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")]))
         out = await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True, prefer_sms=False)
-        self.assertEqual((out["ok"], out["auto_sms"], out["code_type"]), (True, "unavailable", "SentCodeTypeApp"))
+        self.assertEqual((out["ok"], out["auto_sms"], out["code_type"]), (True, "kept", "SentCodeTypeApp"))
         self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+        self.assertTrue(any("did not ask for an SMS" in n for n in self.notices()))
 
     async def test_a_call_is_never_requested_by_the_resend(self):
         adapter = await self.pending(resend=[sent_code("hash-2")])  # SMS first, Telegram offers a call next
@@ -711,7 +712,7 @@ class SmsOnlyTests(Base):
         adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")]))
         results = await self.run_ops({"id": "t270a", "ops": [
             {"op": "change_phone_request", "key": self.a.key, "phone": NEW, "confirm": True, "prefer_sms": False}]})
-        self.assertEqual((results[0]["ok"], results[0]["auto_sms"]), (True, "unavailable"))
+        self.assertEqual((results[0]["ok"], results[0]["auto_sms"]), (True, "kept"))
         self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
         self.assertTrue((await phone_change.cancel_pending(self.rt, self.a.key))["ok"])
         adapter = await self.pending(resend=[sent_code("hash-2")])

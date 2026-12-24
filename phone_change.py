@@ -27,7 +27,8 @@ code view with auth.resendCode(phone_number, phone_code_hash)
 (LoginActivitySmsView.resendCode, used for the change-number flow too);
 resend_code sends exactly that request and nothing else (v2.70: only when Telegram says the next
 delivery is an SMS, never a call; request_code asks for the SMS at once when the first delivery went
-to the app). After that the bot saves the number
+to the app, unless the owner keeps the app delivery with prefer_sms=False). After that the bot saves
+the number
 Telegram itself reports, so the phone-tail guard of every later op keeps
 working. Nothing else is touched: no logout, no other device, no other
 account, no password change, no reset job.
@@ -498,7 +499,7 @@ async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool
             # v2.70: the first delivery went to the account's other devices; ask for the SMS at once.
             out["auto_sms"] = "not_needed"
             if code_type == "SentCodeTypeApp":
-                out["auto_sms"] = "unavailable"
+                out["auto_sms"] = "kept" if not prefer_sms else "unavailable"
                 if prefer_sms and next_type in SMS_NEXT:
                     out["auto_sms"] = "asked"
                     try:
@@ -537,6 +538,8 @@ async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool
                    if out["auto_sms"] == "failed" else "")
                 + ("Telegram offers no SMS for this number; the code is in the Telegram app on the account's "
                    "other devices. " if out["auto_sms"] == "unavailable" else "")
+                + ("The code is in the Telegram app on the account's other devices; the bot did not ask for an "
+                   "SMS. " if out["auto_sms"] == "kept" else "")
                 + "Confirm the code within 15 minutes."
                 + ("\n\nThis account has a saved password-reset job (waiting). It was not changed; check it "
                    "after the number change." if out["reset_status"] == "waiting" else ""))

@@ -51,7 +51,7 @@ from device_reset import DeviceResetService, confirm_screen
 import phone_change
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.70"
+VERSION = "2.71"
 AUDIT_TIMEOUT = 120            # v2.62: one account's reset check, including the wait for its own lock
 RESET_MONITOR_MIN = 3600       # v2.62: never poll faster than hourly
 RESET_MONITOR_MAX = 21600      # v2.62: never wait longer than six hours between two passes
@@ -1143,15 +1143,17 @@ def phone_keyboard(stage: str, *, again: bool = True) -> Markup:
     if stage == "new":
         return Markup([[stop]])
     if stage == "confirm":
-        return Markup([[Button("Send the code", callback_data="phone:send")], [stop]])
+        return Markup([[Button("Send the code by SMS", callback_data="phone:send")],
+                       [Button("Send the code to the Telegram app", callback_data="phone:sendapp")], [stop]])
     rows = [[Button("Send the code again", callback_data="phone:resend")]] if again else []
     return Markup(rows + [[Button("Drop this request", callback_data="phone:drop")], [stop]])
 
 
-def phone_again_line(next_type) -> str:
+def phone_again_line(next_type, code_type="") -> str:
     """What Send the code again would do, in the owner's words (the bot never requests a call)."""
     if str(next_type or "") in phone_change.SMS_NEXT:
-        return "Send the code again asks Telegram for another SMS. "
+        return ("Send the code again asks Telegram for an SMS instead; this code then stops working. "
+                if str(code_type or "") == "SentCodeTypeApp" else "Send the code again asks Telegram for another SMS. ")
     if str(next_type or "") in phone_change.CALL_NEXT:
         return "Telegram's next delivery would be a phone call, and the bot does not place calls. "
     return "Telegram offers no further SMS for this number, so the bot will not send the code again. "
@@ -1207,8 +1209,13 @@ def _phone_sent_text(account, tail: str, out: dict) -> str:
                      str(out.get("auto_sms_error") or "an error") + ". ")
         elif out.get("auto_sms") == "unavailable":
             text += "Telegram offers no SMS for this number. "
+        elif out.get("auto_sms") == "kept":
+            text += "The bot did not ask for an SMS, so this is the code to enter. "
+    if out.get("code_type") != "SentCodeTypeApp":
+        text += ("If no SMS arrives, check the phone's Spam or Blocked folder. If the SIM cannot receive Telegram's "
+                 "SMS at all, drop this request and start again with Send the code to the Telegram app. ")
     return text + ("Enter the code here within 15 minutes. It is deleted from this chat best-effort and never stored. "
-                   + phone_again_line(out.get("next_type")) + "/cancel stops input.")
+                   + phone_again_line(out.get("next_type"), out.get("code_type")) + "/cancel stops input.")
 
 
 async def changenumber_action(update, context, key=None):
@@ -1231,7 +1238,7 @@ async def changenumber_action(update, context, key=None):
             "\nNew number: ending " + (pending_phone_tail(rt, account) or "????") +
             ". The bot can confirm that code for about " + str(max(1, left // 60)) + " more minute(s).\n\n"
             "Enter the code Telegram sent to that number. It is deleted from this chat best-effort and never stored. "
-            + phone_again_line(state["next_type"]) + "Drop this request stops it. /cancel stops input.",
+            + phone_again_line(state["next_type"], state["code_type"]) + "Drop this request stops it. /cancel stops input.",
             phone_keyboard("code", again=phone_change.sms_next(state)), edit=True)
         return
     expired = state["status"] == "code_sent" and int(state["expires_at"]) <= int(time.time())
@@ -1279,11 +1286,13 @@ async def _phone_input(update, context, rt, step: str, text: str):
             "\n\nTelegram will send a confirmation code to the NEW number. The account keeps its ID, chats and "
             "contacts; the number changes only when that code is confirmed. If the account has a 2FA cloud "
             "password, Telegram may ask for it and the bot can answer only with the saved universal password. "
-            "The bot asks Telegram for an SMS and never requests a call. No session is logged out.",
+            "The bot asks Telegram for an SMS and never requests a call. If the SIM does not receive Telegram's "
+            "SMS, use Send the code to the Telegram app: the code then stays in the Telegram app on this "
+            "account's other devices. No session is logged out.",
             phone_keyboard("confirm"))
         return
     if step == "phone_confirm":
-        await _phone_reply(update, context, "Use the button on the confirmation card above to send the code, or /cancel "
+        await _phone_reply(update, context, "Use a button on the confirmation card above to send the code, or /cancel "
                                             "to stop. Nothing was sent.", phone_keyboard("confirm"))
         return
     out = await phone_change.confirm_code(rt, account.key, text)
@@ -2639,7 +2648,8 @@ async def _cb_phone(update, context, rt):
                                             "was sent. Run /changenumber on the intended account.", edit=True)
         return
     account = rt.current
-    if action == "send":
+    if action in ("send", "sendapp"):
+        prefer_sms = action == "send"  # v2.71: sendapp keeps the code in the Telegram app on the other devices
         draft = context.user_data.get("draft")
         if (not isinstance(draft, dict) or draft.get("account_key") != account.key
                 or context.user_data.get("flow") != "phone_confirm"):
@@ -2654,7 +2664,7 @@ async def _cb_phone(update, context, rt):
             await _phone_reply(update, context, "This number-change step could not be opened. Nothing was sent. Run "
                                                 "/changenumber again.", edit=True)
             return
-        out = await phone_change.request_code(rt, account.key, new_phone, confirm=True)
+        out = await phone_change.request_code(rt, account.key, new_phone, confirm=True, prefer_sms=prefer_sms)
         if out.get("ok"):
             context.user_data.update(flow="phone_code", phone_created=int(time.time()), draft={})
             await _phone_reply(update, context, _phone_sent_text(account, new_phone[-4:], out),

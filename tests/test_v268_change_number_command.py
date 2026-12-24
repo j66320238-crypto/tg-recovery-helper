@@ -410,6 +410,26 @@ class GuidedFlowTests(Base):
         self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
         self.assertEqual(self.state()["code_type"], "SentCodeTypeSms")
 
+    async def test_the_code_can_be_kept_in_the_telegram_app(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+                                          confirm=[user()]))
+        await bot.changenumber_command(update(), self.ctx)
+        card = typed(NEW)
+        await bot.text_input(card, self.ctx)
+        self.assertIn("Send the code to the Telegram app", text_of(card))
+        sent = update(action="phone:sendapp")
+        await bot.callback(sent, self.ctx)
+        self.assertEqual(self.ctx.user_data["flow"], "phone_code")
+        self.assertIn("OTHER devices, not to the new number", edits_of(sent)[0])
+        self.assertIn("did not ask for an SMS", edits_of(sent)[0])
+        self.assertIn("this code then stops working", edits_of(sent)[0])
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])  # no resend replaced the code
+        self.assertEqual(self.state()["code_type"], "SentCodeTypeApp")
+        coded = typed(CODE)
+        await bot.text_input(coded, self.ctx)
+        self.assertIn("NUMBER CHANGED", text_of(coded))
+        self.assertEqual(self.saved()["owner_phone"], NEW)
+
     async def test_the_app_delivery_is_kept_when_telegram_offers_no_sms(self):
         adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[
             types.auth.SentCode(type=types.auth.SentCodeTypeApp(length=5), phone_code_hash="hash-1",
@@ -430,7 +450,10 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("changenumber", {b.callback_data for row in bot.menu().inline_keyboard for b in row})
         self.assertIn("changenumber", bot.EXACT_CALLBACKS)
         self.assertTrue(any(prefix == "phone:" for prefix, _ in bot.PREFIX_CALLBACKS))
-        self.assertEqual(bot.VERSION, "2.70")
+        self.assertEqual(bot.VERSION, "2.71")
+        confirm = [b.callback_data for row in bot.phone_keyboard("confirm").inline_keyboard for b in row]
+        self.assertIn("phone:send", confirm)
+        self.assertIn("phone:sendapp", confirm)
         with_again = [b.callback_data for row in bot.phone_keyboard("code", again=True).inline_keyboard for b in row]
         without = [b.callback_data for row in bot.phone_keyboard("code", again=False).inline_keyboard for b in row]
         self.assertIn("phone:resend", with_again)
