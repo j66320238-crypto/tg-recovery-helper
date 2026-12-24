@@ -472,7 +472,10 @@ class ConfirmTests(Base):
 
 class ResendTests(Base):
     async def test_the_pending_code_is_sent_again_the_way_the_official_app_does(self):
-        adapter = await self.pending(send=[app_code("hash-1")], resend=[sent_code("hash-2")])
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+                                          resend=[sent_code("hash-2")]))
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True,
+                                                         prefer_sms=False))["ok"])
         out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
         self.assertEqual((out["ok"], out["resent"], out["previous_type"], out["code_type"], out["next_type"]),
                          (True, True, "SentCodeTypeApp", "SentCodeTypeSms", "CodeTypeCall"))
@@ -520,7 +523,7 @@ class ResendTests(Base):
 
     async def test_a_dead_pending_code_closes_the_request(self):
         adapter = await self.pending(resend=[errors.PhoneCodeExpiredError(request=None)])
-        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True, allow_call=True)
         self.assertEqual((out["ok"], out["resent"], out["error"], out["stage"]),
                          (False, False, "PhoneCodeExpiredError", "resend"))
         state = self.state()
@@ -595,7 +598,10 @@ class OneShotTests(Base):
         self.assertNotIn("919876543210", values)
 
     async def test_the_resend_runs_as_a_one_shot(self):
-        adapter = await self.pending(send=[app_code("hash-1")], resend=[sent_code("hash-2")])
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+                                          resend=[sent_code("hash-2")]))
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True,
+                                                         prefer_sms=False))["ok"])
         results = await self.run_ops({"id": "t267e", "ops": [
             {"op": "change_phone_resend", "key": self.a.key, "confirm": True},
             {"op": "change_phone_resend", "key": "../etc", "confirm": True}]})
@@ -619,6 +625,104 @@ class OneShotTests(Base):
             {"op": "change_phone_status", "key": "../etc"}]})
         self.assertEqual([row["error"] for row in results], ["InvalidKey"] * 4)
         self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+
+
+class SmsOnlyTests(Base):
+    """v2.70: the code comes by SMS; a call is never requested."""
+
+    def app_then(self, next_type, hash_value="hash-1"):
+        return types.auth.SentCode(type=types.auth.SentCodeTypeApp(length=5), phone_code_hash=hash_value,
+                                   next_type=next_type, timeout=0)
+
+    async def test_the_sms_is_asked_for_at_once_when_the_first_delivery_was_the_app(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+                                          resend=[sent_code("hash-2")]))
+        out = await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True)
+        self.assertEqual((out["ok"], out["requested"], out["auto_sms"], out["code_type"], out["next_type"]),
+                         (True, True, "sent", "SentCodeTypeSms", "CodeTypeCall"))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
+        self.assertEqual((adapter.requests[1].phone_number, adapter.requests[1].phone_code_hash), (NEW, "hash-1"))
+        state = self.state()
+        self.assertEqual((state["status"], state["code_type"], state["attempts"]), ("code_sent", "SentCodeTypeSms", 0))
+        self.assertEqual(self.rt.vault.open(state["code_hash"]), "hash-2")
+        self.assertGreaterEqual(state["expires_at"], int(time.time()) + phone_change.PENDING_TTL - 5)
+        self.assertTrue(any("asked Telegram for the SMS at once" in n for n in self.notices()))
+        self.assertFalse(any(NEW in n for n in self.notices()))
+        self.assertEqual(self.saved()["owner_phone"], OLD)  # asking never changes the number
+
+    async def test_a_failed_sms_request_keeps_the_code_from_the_app(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+                                          resend=[errors.FloodWaitError(request=None)]))
+        out = await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True)
+        self.assertEqual((out["ok"], out["auto_sms"], out["auto_sms_error"], out["code_type"]),
+                         (True, "failed", "FloodWaitError", "SentCodeTypeApp"))
+        state = self.state()
+        self.assertEqual((state["status"], state["code_type"], state["next_type"]),
+                         ("code_sent", "SentCodeTypeApp", "CodeTypeSms"))
+        self.assertEqual(self.rt.vault.open(state["code_hash"]), "hash-1")
+        self.assertTrue(any("but Telegram answered FloodWaitError" in n for n in self.notices()))
+        self.attach(FakeAdapter(created_at=self.now - 30 * 86400, confirm=[user()]))
+        self.assertTrue((await phone_change.confirm_code(self.rt, self.a.key, "12345"))["ok"])
+        self.assertEqual(self.saved()["owner_phone"], NEW)
+
+    async def test_no_sms_request_when_telegram_offers_only_a_call_or_nothing(self):
+        for next_type in (types.auth.CodeTypeCall(), None):
+            with self.subTest(next_type=next_type):
+                adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400,
+                                                  send=[self.app_then(next_type, "hash-1")]))
+                out = await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True)
+                self.assertEqual((out["ok"], out["auto_sms"], out["code_type"]), (True, "unavailable", "SentCodeTypeApp"))
+                self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+                self.assertTrue((await phone_change.cancel_pending(self.rt, self.a.key))["ok"])
+
+    async def test_the_owner_can_keep_the_first_delivery(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")]))
+        out = await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True, prefer_sms=False)
+        self.assertEqual((out["ok"], out["auto_sms"], out["code_type"]), (True, "unavailable", "SentCodeTypeApp"))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+
+    async def test_a_call_is_never_requested_by_the_resend(self):
+        adapter = await self.pending(resend=[sent_code("hash-2")])  # SMS first, Telegram offers a call next
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual((out["ok"], out["resent"], out["error"], out["next_type"]),
+                         (False, False, "CallNotAllowed", "CodeTypeCall"))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])  # nothing was sent
+        self.assertEqual(self.state()["status"], "code_sent")
+        self.assertTrue(any("does not place calls" in n for n in self.notices()))
+        # only an explicit owner decision can ask for the call
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True, allow_call=True)
+        self.assertEqual((out["ok"], out["resent"], out["code_type"]), (True, True, "SentCodeTypeSms"))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
+
+    async def test_no_resend_when_telegram_offers_no_further_delivery(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[word_code("hash-1")]))
+        self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True))["ok"])
+        out = await phone_change.resend_code(self.rt, self.a.key, confirm=True)
+        self.assertEqual((out["ok"], out["resent"], out["error"], out["next_type"]), (False, False, "NoSmsNext", ""))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+
+    async def test_the_status_names_the_delivery_and_the_next_one(self):
+        await self.pending(send=[app_code("hash-1")], resend=[sent_code("hash-2")])
+        out = await phone_change.status(self.rt, self.a.key)
+        self.assertEqual((out["ok"], out["state"], out["code_type"], out["next_type"], out["sms_next"]),
+                         (True, "code_sent", "SentCodeTypeSms", "CodeTypeCall", False))
+
+    async def test_the_one_shots_take_the_sms_only_settings(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")]))
+        results = await self.run_ops({"id": "t270a", "ops": [
+            {"op": "change_phone_request", "key": self.a.key, "phone": NEW, "confirm": True, "prefer_sms": False}]})
+        self.assertEqual((results[0]["ok"], results[0]["auto_sms"]), (True, "unavailable"))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+        self.assertTrue((await phone_change.cancel_pending(self.rt, self.a.key))["ok"])
+        adapter = await self.pending(resend=[sent_code("hash-2")])
+        results = await self.run_ops({"id": "t270b", "ops": [
+            {"op": "change_phone_resend", "key": self.a.key, "confirm": True}]})
+        self.assertEqual((results[0]["ok"], results[0]["error"]), (False, "CallNotAllowed"))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+        results = await self.run_ops({"id": "t270c", "ops": [
+            {"op": "change_phone_resend", "key": self.a.key, "confirm": True, "allow_call": True}]})
+        self.assertEqual((results[0]["ok"], results[0]["resent"]), (True, True))
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
 
 
 class StateTests(unittest.TestCase):

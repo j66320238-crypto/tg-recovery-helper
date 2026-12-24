@@ -37,6 +37,12 @@ def app_code(hash_value="hash-1"):
                                next_type=types.auth.CodeTypeSms(), timeout=0)
 
 
+def sms_then_sms(hash_value="hash-1"):
+    """SMS first and an SMS as the next delivery (the bot asks for the next delivery only when it is an SMS)."""
+    return types.auth.SentCode(type=types.auth.SentCodeTypeSms(length=5), phone_code_hash=hash_value,
+                               next_type=types.auth.CodeTypeSms(), timeout=60)
+
+
 def user(phone="919876543210", uid=UID):
     return types.User(id=uid, phone=phone, first_name="Owner")
 
@@ -278,7 +284,7 @@ class GuidedFlowTests(Base):
         self.assertEqual(self.adapter.names(), ["SendChangePhoneCodeRequest"])  # nothing was sent again
 
     async def test_a_resend_of_a_dead_code_closes_the_step(self):
-        self.attach(FakeAdapter(created_at=self.now - 30 * 86400,
+        self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[sms_then_sms()],
                                 resend=[errors.PhoneCodeExpiredError(request=None)]))
         self.assertTrue((await phone_change.request_code(self.rt, self.a.key, NEW, confirm=True))["ok"])
         await bot.changenumber_command(update(), self.ctx)
@@ -290,14 +296,14 @@ class GuidedFlowTests(Base):
         self.assertEqual(self.state()["status"], "failed")
         self.assertEqual(self.saved()["owner_phone"], OLD)
 
-    async def test_send_again_and_drop(self):
-        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+    async def test_send_again_asks_telegram_for_another_sms_and_drop(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[sms_then_sms("hash-1")],
                                           resend=[sent_code("hash-2")]))
         await bot.changenumber_command(update(), self.ctx)
         await bot.text_input(typed(NEW), self.ctx)
         sent = update(action="phone:send")
         await bot.callback(sent, self.ctx)
-        self.assertIn("OTHER devices", edits_of(sent)[0])
+        self.assertIn("Delivery: SMS", edits_of(sent)[0])
         again = update(action="phone:resend")
         await bot.callback(again, self.ctx)
         self.assertIn("CODE SENT AGAIN", edits_of(again)[0])
@@ -376,6 +382,47 @@ class GuidedFlowTests(Base):
         self.assertEqual(self.ctx.user_data["flow"], "phone_new")
 
 
+    async def test_a_call_is_never_requested(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[sent_code("hash-1")]))
+        await bot.changenumber_command(update(), self.ctx)
+        await bot.text_input(typed(NEW), self.ctx)
+        sent = update(action="phone:send")
+        await bot.callback(sent, self.ctx)
+        self.assertIn("does not place calls", edits_of(sent)[0])
+        again = update(action="phone:resend")
+        await bot.callback(again, self.ctx)
+        self.assertIn("CODE NOT SENT AGAIN", edits_of(again)[0])
+        self.assertIn("does not place calls", edits_of(again)[0])
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])  # no resend was sent
+        self.assertEqual(self.state()["status"], "code_sent")
+        self.assertEqual(self.ctx.user_data["flow"], "phone_code")
+
+    async def test_the_sms_is_asked_for_at_once_when_the_first_delivery_was_the_app(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[app_code("hash-1")],
+                                          resend=[sent_code("hash-2")]))
+        await bot.changenumber_command(update(), self.ctx)
+        await bot.text_input(typed(NEW), self.ctx)
+        sent = update(action="phone:send")
+        await bot.callback(sent, self.ctx)
+        self.assertIn("Delivery: SMS", edits_of(sent)[0])
+        self.assertIn("asked Telegram for the SMS at once", edits_of(sent)[0])
+        self.assertNotIn("OTHER devices, not to the new number", edits_of(sent)[0])
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest", "ResendCodeRequest"])
+        self.assertEqual(self.state()["code_type"], "SentCodeTypeSms")
+
+    async def test_the_app_delivery_is_kept_when_telegram_offers_no_sms(self):
+        adapter = self.attach(FakeAdapter(created_at=self.now - 30 * 86400, send=[
+            types.auth.SentCode(type=types.auth.SentCodeTypeApp(length=5), phone_code_hash="hash-1",
+                                next_type=types.auth.CodeTypeCall(), timeout=0)]))
+        await bot.changenumber_command(update(), self.ctx)
+        await bot.text_input(typed(NEW), self.ctx)
+        sent = update(action="phone:send")
+        await bot.callback(sent, self.ctx)
+        self.assertIn("OTHER devices, not to the new number", edits_of(sent)[0])
+        self.assertIn("Telegram offers no SMS for this number", edits_of(sent)[0])
+        self.assertEqual(adapter.names(), ["SendChangePhoneCodeRequest"])
+
+
 class RegistrationTests(unittest.TestCase):
     def test_help_menu_tables_and_version(self):
         self.assertIn("/changenumber", bot.HELP)
@@ -383,7 +430,12 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("changenumber", {b.callback_data for row in bot.menu().inline_keyboard for b in row})
         self.assertIn("changenumber", bot.EXACT_CALLBACKS)
         self.assertTrue(any(prefix == "phone:" for prefix, _ in bot.PREFIX_CALLBACKS))
-        self.assertEqual(bot.VERSION, "2.69.1")
+        self.assertEqual(bot.VERSION, "2.70")
+        with_again = [b.callback_data for row in bot.phone_keyboard("code", again=True).inline_keyboard for b in row]
+        without = [b.callback_data for row in bot.phone_keyboard("code", again=False).inline_keyboard for b in row]
+        self.assertIn("phone:resend", with_again)
+        self.assertNotIn("phone:resend", without)
+        self.assertIn("phone:drop", without)
         self.assertIn("changenumber", inspect.getsource(bot.main))
         self.assertIn("phone_account", inspect.getsource(bot.clear_draft))
 

@@ -1109,9 +1109,11 @@ async def run_one_shot_ops(rt, app=None) -> bool:
         elif kind == "change_phone_request":
             results.append(await _phone_request(rt, str(op.get("key") or ""), str(op.get("phone") or ""),
                                                confirm=op.get("confirm"),
-                                               use_saved_password=op.get("use_saved_password") is not False))
+                                               use_saved_password=op.get("use_saved_password") is not False,
+                                               prefer_sms=op.get("prefer_sms") is not False))
         elif kind == "change_phone_resend":
-            results.append(await _phone_resend(rt, str(op.get("key") or ""), confirm=op.get("confirm")))
+            results.append(await _phone_resend(rt, str(op.get("key") or ""), confirm=op.get("confirm"),
+                                               allow_call=op.get("allow_call") is True))
         elif kind == "change_phone_confirm":
             results.append(await _phone_confirm(rt, str(op.get("key") or ""), str(op.get("code") or "")))
         elif kind == "change_phone_status":

@@ -25,7 +25,9 @@ Telegram app on those devices (auth.sentCodeTypeApp) and offers SMS as the
 next type. The official app then asks for the next delivery from its shared
 code view with auth.resendCode(phone_number, phone_code_hash)
 (LoginActivitySmsView.resendCode, used for the change-number flow too);
-resend_code sends exactly that request and nothing else. After that the bot saves the number
+resend_code sends exactly that request and nothing else (v2.70: only when Telegram says the next
+delivery is an SMS, never a call; request_code asks for the SMS at once when the first delivery went
+to the app). After that the bot saves the number
 Telegram itself reports, so the phone-tail guard of every later op keeps
 working. Nothing else is touched: no logout, no other device, no other
 account, no password change, no reset job.
@@ -62,6 +64,11 @@ _CODE = re.compile(r"\d{4,8}\Z")
 # Telegram Premium can deliver the code as ONE word inside a longer SMS.
 _WORD_CODE = re.compile(r"[A-Za-z][A-Za-z'\-]{2,31}\Z")
 _WORD_TYPES = ("SentCodeTypeSmsWord", "SentCodeTypeSmsPhrase")
+# v2.70: the owner wants the code by SMS. Telegram names the delivery of the NEXT resend in next_type;
+# the bot asks for it only when that is an SMS and never requests a call.
+SMS_NEXT = frozenset({"CodeTypeSms", "CodeTypeSmsWord", "CodeTypeSmsPhrase", "CodeTypeFragmentSms"})
+CALL_NEXT = frozenset({"CodeTypeCall", "CodeTypeFlashCall", "CodeTypeMissedCall"})
+_SENT_SMS = frozenset({"SentCodeTypeSms", "SentCodeTypeSmsWord", "SentCodeTypeSmsPhrase", "SentCodeTypeFragmentSms"})
 # A confirmation failure after which a new code must be requested.
 _FINAL = frozenset({"PhoneCodeExpiredError", "PhoneCodeHashEmptyError", "PhoneNumberOccupiedError",
                     "PhoneNumberInvalidError", "PasswordStillRequired"})
@@ -79,6 +86,17 @@ def _one_line(text, limit: int = 200) -> str:
 
 def _digits_of(user) -> str:
     return phone_digits(str(getattr(user, "phone", "") or getattr(user, "phone_number", "") or ""))
+
+
+def _delivery(sent) -> tuple[str, str]:
+    """(delivery Telegram used, delivery Telegram offers next or "")."""
+    return (type(getattr(sent, "type", None)).__name__[:80],
+            type(sent.next_type).__name__[:80] if getattr(sent, "next_type", None) is not None else "")
+
+
+def sms_next(state) -> bool:
+    """True when Telegram itself says the next delivery of the pending code is an SMS."""
+    return str(state.get("next_type") or "") in SMS_NEXT
 
 
 def _saved_digits(data: dict) -> str:
@@ -303,6 +321,12 @@ def _reason(out: dict) -> str:
         return "Too many wrong codes were tried for this request. Request a new code."
     if error == "PendingUnreadable":
         return "The pending request could not be opened (its encryption key is missing). Request a new code."
+    if error == "CallNotAllowed":
+        return ("Telegram's next delivery for this code is a phone call, and the bot does not place calls. "
+                "Use the code already sent, or request a new code.")
+    if error == "NoSmsNext":
+        return ("Telegram offers no SMS for this number right now, so the bot did not ask for another delivery. "
+                "Use the code already sent, or request a new code.")
     if error == "FloodWaitError":
         return ("Telegram rate-limited the request" + ("; wait about " + _span(int(out.get("flood_wait_s") or 0))
                                                      if out.get("flood_wait_s") else "") + ".")
@@ -381,7 +405,8 @@ def _flood(out: dict, error) -> None:
     out["flood_wait_s"] = seconds
 
 
-async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool = True) -> dict:
+async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool = True,
+                       prefer_sms: bool = True) -> dict:
     """Step 1: ask Telegram to send the confirmation code to a NEW number.
 
     Read-only for the account: the number changes only in confirm_code."""
@@ -463,14 +488,39 @@ async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool
             if type(sent).__name__ != "SentCode" or not str(getattr(sent, "phone_code_hash", "") or ""):
                 out["error"] = "UnexpectedCodeType"  # never store a request Telegram did not describe
                 return _not_started(rt, out, label)
+            code_type, next_type = _delivery(sent)
             state.update(status="code_sent", requested_at=now, expires_at=now + PENDING_TTL,
                          new_phone=rt.vault.seal(new_phone),
                          code_hash=rt.vault.seal(str(sent.phone_code_hash)),
-                         code_type=type(getattr(sent, "type", None)).__name__[:80],
-                         next_type=(type(sent.next_type).__name__[:80]
-                                    if getattr(sent, "next_type", None) is not None else ""),
+                         code_type=code_type, next_type=next_type,
                          password_used=password_used, allow_password=bool(use_saved_password),
                          attempts=0, last_error="", done_at=0, old_tail=live[-4:], new_tail="")
+            # v2.70: the first delivery went to the account's other devices; ask for the SMS at once.
+            out["auto_sms"] = "not_needed"
+            if code_type == "SentCodeTypeApp":
+                out["auto_sms"] = "unavailable"
+                if prefer_sms and next_type in SMS_NEXT:
+                    out["auto_sms"] = "asked"
+                    try:
+                        again = await _resend(adapter, new_phone, str(sent.phone_code_hash))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        out["auto_sms"] = "failed"
+                        out["auto_sms_error"] = _class(error)
+                        _flood(out, error)
+                    else:
+                        if type(again).__name__ == "SentCode" and str(getattr(again, "phone_code_hash", "") or ""):
+                            code_type, next_type = _delivery(again)
+                            now = int(time.time())
+                            state.update(code_hash=rt.vault.seal(str(again.phone_code_hash)), code_type=code_type,
+                                         next_type=next_type, requested_at=now, expires_at=now + PENDING_TTL)
+                            out["auto_sms"] = "sent" if code_type in _SENT_SMS else "failed"
+                            if out["auto_sms"] == "failed":
+                                out["auto_sms_error"] = code_type
+                        else:
+                            out["auto_sms"] = "failed"
+                            out["auto_sms_error"] = "UnexpectedCodeType"
             account.store.update(**{STATE_KEY: state})
             out.update(ok=True, requested=True, code_type=state["code_type"], next_type=state["next_type"],
                        expires_at=state["expires_at"], password_used=password_used)
@@ -480,11 +530,18 @@ async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool
                 "The number is NOT changed yet - it changes only when that code is confirmed.\n\n"
                 + ("Telegram required the 2FA cloud password and the saved universal password passed its "
                    "check. " if password_used else "No password was needed or used. ")
+                + ("The first delivery went to the Telegram app on the account's other devices, so the bot asked "
+                   "Telegram for the SMS at once. " if out["auto_sms"] == "sent" else "")
+                + ("The bot asked Telegram for an SMS at once, but Telegram answered " + out["auto_sms_error"] +
+                   "; the code is in the Telegram app on the account's other devices. "
+                   if out["auto_sms"] == "failed" else "")
+                + ("Telegram offers no SMS for this number; the code is in the Telegram app on the account's "
+                   "other devices. " if out["auto_sms"] == "unavailable" else "")
                 + "Confirm the code within 15 minutes."
                 + ("\n\nThis account has a saved password-reset job (waiting). It was not changed; check it "
                    "after the number change." if out["reset_status"] == "waiting" else ""))
-            log.info("Phone-change code requested for one account (delivery %s, password used: %s)",
-                     state["code_type"], password_used)
+            log.info("Phone-change code requested for one account (delivery %s, auto SMS: %s, password used: %s)",
+                     state["code_type"], out["auto_sms"], password_used)
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -497,7 +554,7 @@ async def request_code(rt, key: str, phone, *, confirm, use_saved_password: bool
     return out
 
 
-async def resend_code(rt, key: str, *, confirm) -> dict:
+async def resend_code(rt, key: str, *, confirm, allow_call: bool = False) -> dict:
     """Ask Telegram to send the pending code again (the official app's own "resend code" request).
 
     Read-only for the account: the number changes only in confirm_code."""
@@ -548,6 +605,11 @@ async def resend_code(rt, key: str, *, confirm) -> dict:
                 out["error"] = "UnsupportedLibrary"
                 return _not_resent(rt, out, label)
             out["previous_type"] = state["code_type"]
+            out["next_type"] = str(state["next_type"] or "")
+            if not allow_call and out["next_type"] not in SMS_NEXT:
+                # v2.70: the owner wants SMS only; a call is never requested.
+                out["error"] = "CallNotAllowed" if out["next_type"] in CALL_NEXT else "NoSmsNext"
+                return _not_resent(rt, out, label)
             stage = "resend"
             try:
                 sent = await _resend(adapter, new_phone, code_hash)
@@ -785,7 +847,8 @@ async def status(rt, key: str) -> dict:
         now = int(time.time())
         out.update(state=state["status"], attempts=int(state["attempts"]), pending_expires_at=state["expires_at"],
                    old_tail=state["old_tail"], new_tail=state["new_tail"], last_error=state["last_error"],
-                   done_at=state["done_at"],
+                   done_at=state["done_at"], code_type=state["code_type"], next_type=state["next_type"],
+                   sms_next=sms_next(state),
                    password_saved=bool(str(rt.store.reload().get("universal_password") or "").startswith("fernet:")))
         if not data.get("session_name"):
             out["error"] = "NoSession"
