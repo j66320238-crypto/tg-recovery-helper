@@ -175,6 +175,18 @@ async def _probe(rt, key: str) -> dict:
             adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
             me = account.sessions.me
             out["me_ok"] = bool(me)
+            # v2.69.1: the copy cached at connect time is stale after a number change made in
+            # the official app, so read the account again (read-only users.getUsers).
+            out["phone_live"] = False
+            try:
+                fresh = await asyncio.wait_for(adapter.client.get_me(), 30)
+                if fresh is not None and int(getattr(fresh, "id", 0) or 0) == int(getattr(me, "id", 0) or 0):
+                    me = account.sessions.me = fresh
+                    out["phone_live"] = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                out["phone_live_error"] = _class(error)
             out["phone_tail"] = phone_digits(str(getattr(me, "phone", "") or ""))[-4:] if me else ""
             target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
             out["id_match"] = bool(target and me and int(me.id) == target)

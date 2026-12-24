@@ -51,7 +51,7 @@ from device_reset import DeviceResetService, confirm_screen
 import phone_change
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.69"
+VERSION = "2.69.1"
 AUDIT_TIMEOUT = 120            # v2.62: one account's reset check, including the wait for its own lock
 RESET_MONITOR_MIN = 3600       # v2.62: never poll faster than hourly
 RESET_MONITOR_MAX = 21600      # v2.62: never wait longer than six hours between two passes
