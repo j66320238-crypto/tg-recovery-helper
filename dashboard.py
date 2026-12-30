@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
 
 from recovery import remaining
-from sessions import dead_session_class, phone_digits
+from sessions import dead_session_class, phone_digits, saved_dead_class
 from security_alerts import alert_status
 from login_guard import guard_status, other_devices_text
 from login_email import email_lines
@@ -89,15 +89,9 @@ def job_view(data: dict, now: int) -> JobView:
 
 def session_dead_hint(data) -> str:
     """v2.56: the saved error class that says Telegram ended this account's
-    session (the forwarder's last check, or the protection lock's), or ""."""
-    sources = [data.get("otp_forward_state")] if data.get("otp_forward_enabled", True) else []
-    sources.append(data.get("protection_state"))
-    for raw in sources:
-        if isinstance(raw, dict):
-            name = str(raw.get("error") or "")
-            if dead_session_class(name):
-                return name
-    return ""
+    session (the v2.72 quarantine flag, the forwarder's last check, or the
+    protection lock's), or ""."""
+    return saved_dead_class(data)
 
 
 def account_button(key: str, action: str, text: str) -> Button:
@@ -149,7 +143,16 @@ def import_screen(result, now: int) -> tuple[str, Markup]:
         if view.kind in ("cooldown", "apply"):
             lines.append(view.note)
     else:
-        lines.append("Phone and Telegram ID came from the live session. No number needs to be typed. No reset started.")
+        if getattr(result, "replaced_dead", False):
+            # v2.72: the dead session was replaced by this fresh login.
+            lines.append("The previous session of this account was dead; this new session replaced it.")
+            if data.get("reset_status") == "waiting":
+                view = job_view(data, now)
+                lines += ["The saved job is kept. Status: " + view.title]
+                if view.deadline:
+                    lines += ["Remaining: " + countdown(view.deadline, now), "Deadline (IST): " + date_time(view.deadline)]
+        lines.append("Phone and Telegram ID came from the live session. No number needs to be typed. "
+                     + ("No new reset was started." if data.get("reset_status") == "waiting" else "No reset started."))
     rows = [[account_button(account.key, "refresh", "Open account"), Button("My IDs", callback_data="myids")]]
     if data.get("reset_status") == "waiting":
         rows.append([account_button(account.key, "check", "Check saved job")])
@@ -174,7 +177,10 @@ def account_screen(account, now: int, *, more: bool = False, master_enabled: boo
         "Session format: " + library, *email_lines(data),
         *([("Session: NOT LOGGED IN — Telegram ended this session (" + dead + "). Nothing can be read or "
             "changed for this account. Send a NEW session file for this number, or use Add ID "
-            "(number + login code), to make it work again.")] if dead else []),
+            "(number + login code), to make it work again."),
+           *(["Telegram ended it because the same session was used from two connections at once. One "
+              ".session file must never be opened in two places (not here twice, not on another device "
+              "or server). The old file cannot be reused."] if "duplicated" in dead.lower() else [])] if dead else []),
         "Security alerts: " + alert_status(data, master_enabled),
         "Protection lock: " + guard_status(data),
         other_devices_text(data),

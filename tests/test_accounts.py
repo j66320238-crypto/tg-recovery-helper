@@ -86,6 +86,7 @@ class MultiAccountTests(unittest.IsolatedAsyncioTestCase):
     async def test_controller_and_target_ids_can_differ(self):
         db = sqlite3.connect(self.a.store.root / "mine.session")
         db.execute("CREATE TABLE sessions (dc_id INTEGER)"); db.commit(); db.close()
+        self.a.store.update(session_name="mine.session")  # v2.72: the owner selects the file; nothing is auto-attached
         class OwnAccount:
             async def connect(self, *args): return SimpleNamespace(id=7777, phone="911234567890", bot=False)
             async def close(self): pass

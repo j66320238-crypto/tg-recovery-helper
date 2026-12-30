@@ -317,7 +317,7 @@ class LoginGuard:
         delay = retry_delay(error)
         if "freshreset" in type(error).__name__.lower():
             delay = max(60, current_created_at + 86400 - int(self.clock()) + 5) if current_created_at else 3600
-        name = type(error).__name__[:80]
+        name = str(getattr(error, "dead_class", "") or type(error).__name__)[:80]  # v2.72
         if isinstance(error, SafeError) and "not logged in" in str(error).lower():
             # v2.56: the real reason, not the wrapper class (same rule as
             # sessions.session_is_dead; inlined to keep the import one-way).

@@ -11,8 +11,11 @@ import hashlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import struct
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -144,14 +147,33 @@ def client_is_up(client) -> bool:
         return False
 
 
-async def reconnect_client(client):
-    """Reconnect the same client. This is not a logout."""
+async def reconnect_client(client, owner=None):
+    """Reconnect the same client. This is not a logout.
+
+    v2.72: a client whose adapter the bot already closed is NEVER reconnected -
+    that would put a second connection on one auth key, which Telegram answers
+    with AUTH_KEY_DUPLICATED and an invalidated session. After a live client is
+    disconnected a short pause lets Telegram see the first connection go before
+    the new one sends anything.
+    """
+    if owner is not None and getattr(owner, "closed", False):
+        raise SafeError("This session connection was closed by the bot; it was not reconnected.")
+    was_up = False
     try:
-        if client_is_up(client):
+        was_up = client_is_up(client)
+        if was_up:
             await client.disconnect()
     except Exception:
         pass
+    if was_up:
+        await asyncio.sleep(RECONNECT_SETTLE_SECONDS)
     await client.connect()
+    if owner is not None and getattr(owner, "closed", False):
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        raise SafeError("This session connection was closed by the bot; it was not reconnected.")
 
 
 RPC_TIMEOUT = 45.0  # v2.45e: no Telegram request may ever await without a deadline.
@@ -179,18 +201,29 @@ async def call_once(owner, func, *args, **kwargs):
     treats as an ordinary per-account error. A network hang can never freeze
     a cycle again."""
     timeout = float(getattr(owner, "rpc_timeout", RPC_TIMEOUT) or RPC_TIMEOUT)
+    if getattr(owner, "closed", False):
+        # v2.72: this client was closed by the bot. Sending through it (or
+        # reconnecting it) could open a second connection on the same auth key.
+        raise SafeError("This session connection was closed by the bot; the request was not sent.")
     try:
         return await asyncio.wait_for(func(*args, **kwargs), timeout)
     except (asyncio.TimeoutError, ConnectionError):
         pass  # fall through to the single bounded reconnect + retry
-    if getattr(owner, "_reconnecting", False):
+    except Exception as error:
+        _note_dead_adapter(owner, error)
+        raise
+    if (getattr(owner, "_reconnecting", False) or getattr(owner, "closed", False)
+            or getattr(owner, "dead_class", "")):
         raise SafeError("Telegram request failed") from None
     owner._reconnecting = True
     try:
-        await asyncio.wait_for(reconnect_client(owner.client), 20.0)
+        await asyncio.wait_for(reconnect_client(owner.client, owner), 20.0)
         return await asyncio.wait_for(func(*args, **kwargs), timeout)
     except (asyncio.TimeoutError, ConnectionError):
         raise SafeError("Telegram request failed after reconnect") from None
+    except Exception as error:
+        _note_dead_adapter(owner, error)
+        raise
     finally:
         owner._reconnecting = False
 
@@ -389,11 +422,160 @@ def session_is_dead(error: Exception) -> bool:
     return dead_session_class(type(error).__name__)
 
 
+# ---- v2.72: exactly one connection per auth key ------------------------------
+# Telegram (core.telegram.org/api/errors): AUTH_KEY_DUPLICATED is emitted when a
+# non-media DC sees ONE logged-in session sending requests in parallel over two
+# TCP connections (same or different IP); the session is then invalidated and
+# only a new login can continue. This process therefore never opens a second
+# connection on a key it already uses, never reconnects a client it has closed,
+# and stops using a key Telegram has refused.
+
+RECONNECT_SETTLE_SECONDS = 2.0
+
+_KEY_LOCK = threading.Lock()
+_LIVE_KEYS: dict[int, str] = {}      # auth key id -> token of the ONE live connection
+_LAST_CLOSED: dict[int, float] = {}  # auth key id -> monotonic time this process closed it
+_DEAD_KEYS: dict[int, str] = {}      # auth key id -> error class Telegram refused it with
+
+
+class SessionQuarantined(SafeError):
+    """Telegram has invalidated this session's auth key; no connection is opened."""
+
+    dead_session = True
+
+    def __init__(self, dead_class: str):
+        self.dead_class = str(dead_class or "")[:80]
+        super().__init__(
+            "This session is not logged in any more: Telegram invalidated it ("
+            + (self.dead_class or "dead session")
+            + "). No connection was opened and no further attempt will be made with this session file. "
+            "A fresh login is required: use /addid or send a new .session file.")
+
+
+def auth_key_id_from_bytes(blob) -> int | None:
+    """Telegram's auth key id: the lower 64 bits of SHA1(auth key). It is public
+    (every MTProto message carries it) and never the key itself."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != 256:
+        return None
+    return struct.unpack("<Q", hashlib.sha1(bytes(blob)).digest()[12:20])[0]
+
+
+def session_key_id(path) -> int | None:
+    """The auth key id stored in a Telethon/Pyrogram SQLite session file (read-only)."""
+    try:
+        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True)
+        try:
+            row = db.execute("SELECT auth_key FROM sessions LIMIT 1").fetchone()
+        finally:
+            db.close()
+    except (sqlite3.DatabaseError, OSError):
+        return None
+    return auth_key_id_from_bytes(row[0]) if row else None
+
+
+def _key_hex(key_id) -> str:
+    return format(int(key_id), "016x") if isinstance(key_id, int) else ""
+
+
+def _key_short(key_id) -> str:
+    return _key_hex(key_id)[:8] or "?"
+
+
+def _claim_key(key_id, token: str) -> None:
+    """Reserve the ONE connection slot of an auth key for this process."""
+    if key_id is None:
+        return
+    with _KEY_LOCK:
+        if key_id in _LIVE_KEYS:
+            raise SafeError(
+                "This exact session is already connected by the bot. A second connection was not opened, "
+                "because Telegram ends a session that is used from two connections at once. Nothing was changed.")
+        _LIVE_KEYS[key_id] = token
+
+
+def _release_key(key_id, token: str) -> None:
+    """Free the slot - only after the connection is really closed."""
+    if key_id is None:
+        return
+    with _KEY_LOCK:
+        if _LIVE_KEYS.get(key_id) == token:
+            _LIVE_KEYS.pop(key_id, None)
+            _LAST_CLOSED[key_id] = time.monotonic()
+
+
+def _live_holders(key_id) -> int:
+    """How many connections this process has open on one auth key (0 or 1)."""
+    if key_id is None:
+        return 0
+    with _KEY_LOCK:
+        return 1 if key_id in _LIVE_KEYS else 0
+
+
+def _quarantine_key(key_id, error) -> None:
+    if key_id is None or not session_is_dead(error):
+        return
+    with _KEY_LOCK:
+        _DEAD_KEYS[key_id] = type(error).__name__[:80]
+
+
+def _dead_key_class(key_id) -> str:
+    if key_id is None:
+        return ""
+    with _KEY_LOCK:
+        return _DEAD_KEYS.get(key_id, "")
+
+
+def _settle_delay(key_id) -> float:
+    """Seconds to wait after this process closed the key's connection."""
+    if key_id is None:
+        return 0.0
+    with _KEY_LOCK:
+        closed = _LAST_CLOSED.get(key_id)
+    if closed is None:
+        return 0.0
+    return max(0.0, RECONNECT_SETTLE_SECONDS - (time.monotonic() - closed))
+
+
+def _note_dead_adapter(owner, error) -> None:
+    """v2.72: a request failed because Telegram refuses this adapter's auth key."""
+    if not session_is_dead(error):
+        return
+    try:
+        owner.dead_class = type(error).__name__[:80]
+    except Exception:
+        pass
+    _quarantine_key(getattr(owner, "key_id", None), error)
+
+
+def saved_dead_class(data) -> str:
+    """The durable record that Telegram refused this profile's session: the
+    v2.72 quarantine flag, or - for a session that died before v2.72 - the last
+    error class the forwarder / protection lock saved. "" when none says so."""
+    data = data or {}
+    name = str(data.get("session_dead_class") or "")[:80]
+    if dead_session_class(name):
+        return name
+    sources = [data.get("otp_forward_state")] if data.get("otp_forward_enabled", True) else []
+    sources.append(data.get("protection_state"))
+    for raw in sources:
+        if isinstance(raw, dict):
+            name = str(raw.get("error") or "")[:80]
+            if dead_session_class(name):
+                return name
+    return ""
+
+
 class TelethonAdapter:
     library = "telethon"
+    closed = False        # v2.72: set by close(); a closed adapter is never used or reconnected
+    dead_class = ""       # v2.72: set when Telegram refuses this adapter's auth key
+    key_id = None         # v2.72: auth key id of the connected session file
+    owner_label = ""
 
     async def connect(self, path: Path, api_id: int, api_hash: str):
         from telethon import TelegramClient
+        self.closed = False
+        self.dead_class = ""
         self.client = TelegramClient(
             str(path.with_suffix("")), api_id, api_hash,
             receive_updates=False, flood_sleep_threshold=0,
@@ -1095,14 +1277,21 @@ class TelethonAdapter:
         return False
 
     async def close(self):
+        self.closed = True  # v2.72: never used or reconnected after this point
         if hasattr(self, "client"):
             await self.client.disconnect()
 
 
 class PyrogramAdapter:
     library = "pyrogram"
+    closed = False        # v2.72: set by close(); a closed adapter is never used or reconnected
+    dead_class = ""       # v2.72: set when Telegram refuses this adapter's auth key
+    key_id = None         # v2.72: auth key id of the connected session file
+    owner_label = ""
 
     async def connect(self, path: Path, api_id: int, api_hash: str):
+        self.closed = False
+        self.dead_class = ""
         # Import inside a running loop: older Pyrogram expects an event loop.
         from pyrogram import Client
         self.client = Client(
@@ -1569,6 +1758,7 @@ class PyrogramAdapter:
         return False
 
     async def close(self):
+        self.closed = True  # v2.72: never used or reconnected after this point
         if hasattr(self, "client") and self.client.is_connected:
             await self.client.disconnect()
 
@@ -1581,6 +1771,8 @@ class SessionManager:
         self.connect_lock = asyncio.Lock()
         self.adapter = None
         self.me = None
+        self.label = self.root.name  # v2.72: profile key in connection logs
+        self._claim = None           # v2.72: (auth key id, token) of the live connection
         for folder in ("sessions", ".runtime", ".incoming"):
             path = self.root / folder
             path.mkdir(exist_ok=True)
@@ -1643,7 +1835,7 @@ class SessionManager:
         self.checked_path(name)
         await self.close()
         self.store.update(session_name=name, library="", registered=False, owner_phone="", detected_user_id=0, detected_phone="",
-                          bot_session_logout_at=0)
+                          bot_session_logout_at=0, session_dead_class="", session_dead_at=0, session_dead_key="")
 
     def _runtime_copy(self, source: Path, library: str) -> Path:
         # Each adapter gets an independent copy. Opening a wrong format must not
@@ -1727,6 +1919,28 @@ class SessionManager:
         async with self.connect_lock:
             return await self._ensure_connected()
 
+    async def drop(self):
+        """Close the cached client and wait until it is really closed (v2.72).
+
+        The old unlocked `_drop_cached()` let a new connection start while the
+        previous client was still closing - two connections on one auth key,
+        which Telegram answers with AUTH_KEY_DUPLICATED. Here the connect lock
+        is held for the whole close, and a close that does not finish in time
+        keeps the auth key reserved (no second connection is opened on it).
+        Bounded and never raises on its own: the callers are error handlers.
+        """
+        try:
+            await asyncio.wait_for(self._locked_drop(), 10)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.warning("Session close did not finish for %s (%s); its auth key stays reserved",
+                        self.label, type(error).__name__)
+
+    async def _locked_drop(self):
+        async with self.connect_lock:
+            await self._drop_cached()
+
     async def _reuse_cached(self) -> bool:
         """Keep a live client. If it dropped, connect the same client again. Never log out."""
         adapter = self.adapter
@@ -1735,28 +1949,90 @@ class SessionManager:
         client = getattr(adapter, "client", None)
         if client is None or not hasattr(client, "connect"):
             return True
+        if getattr(adapter, "dead_class", ""):
+            return False  # v2.72: Telegram refuses this key; drop it, never reconnect.
         if client_is_up(client):
             return True
         try:
             await asyncio.wait_for(client.connect(), 30)
             return True
         except Exception as error:
+            if session_is_dead(error):
+                adapter.dead_class = type(error).__name__[:80]
+                _quarantine_key(getattr(adapter, "key_id", None), error)
             log.warning("Session reconnect failed (%s); no logout", type(error).__name__)
             return False
 
     async def _drop_cached(self):
-        adapter = self.adapter
-        self.adapter = None
-        self.me = None
+        """Close the cached adapter. The caller holds connect_lock."""
+        adapter, self.adapter, self.me = self.adapter, None, None
+        claim, self._claim = self._claim, None
+        if adapter is None:
+            return
         close = getattr(adapter, "close", None)
         if close is None:
+            if claim:
+                _release_key(*claim)
             return
         try:
             await asyncio.wait_for(close(), 10)
         except asyncio.CancelledError:
+            # The close may not have finished: the old client could still be
+            # connected, so its auth key stays reserved and no second
+            # connection can be opened on it in this process.
+            log.warning("Session close was cancelled for %s; its auth key stays reserved", self.label)
             raise
         except Exception:
+            log.warning("Session connection could not be closed for %s; its auth key stays reserved", self.label)
+            return
+        if claim:
+            _release_key(*claim)
+        log.info("Session disconnected for %s (auth key %s)", self.label,
+                 _key_short(getattr(adapter, "key_id", None)))
+
+    async def _close_new(self, adapter) -> bool:
+        """Close an adapter that never became the cached one.
+
+        False when the close did not finish: its client may still be connected,
+        so the auth key stays reserved and no second connection is opened.
+        """
+        try:
+            await asyncio.wait_for(adapter.close(), 10)
+            return True
+        except asyncio.CancelledError:
+            log.warning("Session close was cancelled for %s; its auth key stays reserved", self.label)
+            raise
+        except Exception:
+            log.warning("Session connection could not be closed for %s; its auth key stays reserved", self.label)
+            return False
+
+    def _save_dead(self, key_id, name: str) -> None:
+        """Durable copy: Telegram refused this auth key (survives a restart)."""
+        try:
+            self.store.update(session_dead_class=str(name)[:80], session_dead_at=int(time.time()),
+                              session_dead_key=_key_hex(key_id))
+        except (OSError, SafeError):
             pass
+
+    def _dead_reason(self, key_id, data) -> str:
+        """Why this auth key must not be connected again ("" when it may be)."""
+        if key_id is None:
+            return ""
+        memory = _dead_key_class(key_id)
+        saved = (str(data.get("session_dead_class") or "")
+                 if str(data.get("session_dead_key") or "") == _key_hex(key_id) else "")
+        if memory and not saved:
+            self._save_dead(key_id, memory)
+        return memory or saved
+
+    def _note_dead(self, key_id, error, holders: int) -> None:
+        """Telegram refused this auth key: remember it and stop using the key."""
+        name = type(error).__name__[:80]
+        _quarantine_key(key_id, error)
+        self._save_dead(key_id, name)
+        log.warning("Session quarantined for %s: Telegram refused auth key %s (%s); this bot had %d connection(s) "
+                    "open on that key when it was refused; no further connection is opened for this key until "
+                    "another session file is attached", self.label, _key_short(key_id), name, holders)
 
     async def _ensure_connected(self):
         if self.adapter:
@@ -1768,11 +2044,12 @@ class SessionManager:
             raise SafeError("API credentials are missing or invalid. Run python bot.py --setup in your own terminal.")
         name = data["session_name"]
         if not name:
-            choices = self.candidates()
-            if len(choices) != 1:
-                raise SafeError("No single session is selected. Use /session to select or upload your own .session file.")
-            name = choices[0]
-            self.store.update(session_name=name)
+            # v2.72: a profile connects ONLY the file the owner attached to it.
+            # Auto-picking "the single file found" attached a foreign session to
+            # a logged-out profile and connected it every minute - a second
+            # connection on whatever auth key that file holds.
+            raise SafeError("No session is selected for this account. Send your own .session file, choose one with "
+                            "/session, or use /addid. No session file was opened.")
         # v2.45h: one-shot per account + global 120s budget. The first version
         # slept on EVERY ensure() for 8 minutes, which stretched startup and
         # made the stamp-watchdog kill the service before the first stamp.
@@ -1784,9 +2061,21 @@ class SessionManager:
         preferred = data.get("library")
         order = [preferred] if preferred in ("telethon", "pyrogram") else ["telethon", "pyrogram"]
         for index, library in enumerate(order):
-            adapter = TelethonAdapter() if library == "telethon" else PyrogramAdapter()
+            adapter = None
+            key_id = None
+            token = ""
             try:
                 target = await asyncio.to_thread(self._runtime_copy, source, library)
+                key_id = await asyncio.to_thread(session_key_id, target)
+                dead = self._dead_reason(key_id, data)
+                if dead:
+                    raise SessionQuarantined(dead)  # no client object is even created
+                token = secrets.token_hex(8)
+                _claim_key(key_id, token)  # v2.72: one connection per auth key
+                adapter = TelethonAdapter() if library == "telethon" else PyrogramAdapter()
+                delay = _settle_delay(key_id)
+                if delay > 0:
+                    await asyncio.sleep(delay)  # let Telegram see the old connection go
                 me = await asyncio.wait_for(adapter.connect(target, int(data["api_id"]), data["api_hash"]), 60)
                 if not me or getattr(me, "bot", False) or getattr(me, "is_bot", False):
                     raise SafeError("A logged-in human user session is required, not a bot session.")
@@ -1795,21 +2084,26 @@ class SessionManager:
                     raise SafeError("The session account ID does not match this profile's verified account. Use /addaccount for a different account. No reset was requested.")
                 # Never derive or overwrite the bot controller ID from a session.
                 self.adapter, self.me = adapter, me
+                self._claim = (key_id, token)
+                adapter.key_id, adapter.owner_label = key_id, self.label
                 actual_phone = phone_digits(getattr(me, "phone", "") or getattr(me, "phone_number", ""))
                 self.store.update(library=library, detected_user_id=int(me.id),
                                   detected_phone="+" + actual_phone if actual_phone else "")
+                log.info("Session connected for %s (auth key %s)", self.label, _key_short(key_id))
                 return adapter
             except asyncio.CancelledError:
-                try:
-                    await asyncio.wait_for(adapter.close(), 10)
-                except Exception:
-                    pass
+                if adapter is not None and await self._close_new(adapter) and token:
+                    _release_key(key_id, token)
                 raise
             except Exception as error:
-                try:
-                    await asyncio.wait_for(adapter.close(), 10)
-                except Exception:
-                    pass
+                holders = _live_holders(key_id)
+                if adapter is not None and await self._close_new(adapter) and token:
+                    _release_key(key_id, token)
+                if isinstance(error, SessionQuarantined):
+                    raise
+                if session_is_dead(error):
+                    self._note_dead(key_id, error, holders)
+                    raise SessionQuarantined(type(error).__name__[:80]) from None
                 format_error = isinstance(error, sqlite3.DatabaseError) or (
                     isinstance(error, (ValueError, TypeError)) and any(
                         word in str(error).lower() for word in ("session", "column", "unpack", "database")
@@ -1858,9 +2152,5 @@ class SessionManager:
                           account_user_id=int(me.id), detected_user_id=int(me.id))
 
     async def close(self):
-        if self.adapter:
-            try:
-                await self.adapter.close()
-            finally:
-                self.adapter = None
-                self.me = None
+        async with self.connect_lock:
+            await self._drop_cached()

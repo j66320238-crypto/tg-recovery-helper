@@ -359,6 +359,7 @@ class OwnershipTests(unittest.IsolatedAsyncioTestCase):
         db = sqlite3.connect(self.root / "mine.session")
         db.execute("CREATE TABLE sessions (dc_id INTEGER)")
         db.commit(); db.close()
+        self.store.update(session_name="mine.session")  # v2.72: the owner selects the file; nothing is auto-attached
 
     async def asyncTearDown(self):
         await self.manager.close()

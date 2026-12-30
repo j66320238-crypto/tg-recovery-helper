@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from sessions import identity_from_user
+from sessions import RECONNECT_SETTLE_SECONDS, identity_from_user
 from storage import SafeError, private_mode
 
 log = logging.getLogger(__name__)
@@ -359,6 +359,9 @@ class AddIdService:
         except Exception:
             await self._cleanup()
             raise AddIdStopped("The login session could not be closed safely. Start Add ID again.") from None
+        # v2.72: Telegram must see the login connection go before the import
+        # opens the same auth key again (one connection per auth key).
+        await asyncio.sleep(RECONNECT_SETTLE_SECONDS)
         self.pending = None
         try:
             result = await self.router.import_file(pending.folder / "login.session")

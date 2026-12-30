@@ -138,6 +138,8 @@ def render_alert(account, pending: dict) -> str:
 
 
 def retry_delay(error: Exception) -> int:
+    if getattr(error, "dead_session", False):
+        return 3600  # v2.72: Telegram refused this auth key; do not retry it every minute.
     for key in ("seconds", "value", "retry_after"):
         value = getattr(error, key, None)
         if isinstance(value, timedelta):
@@ -166,7 +168,9 @@ class SecurityMonitor:
     def _defer(self, account, error, *, delivery=False):
         state = alert_state(account.store.reload())
         state["notify_retry_at" if delivery else "retry_at"] = int(self.clock()) + retry_delay(error)
-        state["delivery_error" if delivery else "error"] = type(error).__name__[:80]
+        # v2.72: a quarantined session keeps Telegram's own error class.
+        state["delivery_error" if delivery else "error"] = str(
+            getattr(error, "dead_class", "") or type(error).__name__)[:80]
         if not delivery:
             state["last_check"] = int(self.clock())
         self._save(account, state)

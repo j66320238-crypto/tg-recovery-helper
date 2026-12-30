@@ -71,6 +71,14 @@ DEFAULTS: dict[str, Any] = {
     "library": "",
     # v2.53: when the bot logged out its OWN session for this profile (owner request).
     "bot_session_logout_at": 0,
+    # v2.72: Telegram refused this profile's auth key (the session is dead and
+    # must not be connected again). The class is Telegram's own error class;
+    # the key id ties the record to the exact session file; the notified class
+    # keeps the owner notice to one per dead session.
+    "session_dead_class": "",
+    "session_dead_at": 0,
+    "session_dead_key": "",
+    "session_dead_notified_class": "",
     # v2.56: owner button "End other devices" and its automatic retry.
     "device_reset_state": {},
     # v2.67: a pending phone-number change (the new number and Telegram's

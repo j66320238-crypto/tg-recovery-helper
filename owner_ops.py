@@ -31,6 +31,11 @@ finish (`pending` turns false).
 Telegram's own status line, the current plan and the expiry date of the
 account's boost slots. It runs beside the workers and writes one row per
 profile into this id's record when it finishes (`pending` turns false).
+`detach_shared_session` (v2.72) deletes the SHARED (@local/) session file that
+the old auto-attach put on a profile whose own bot session was logged out on the
+owner's order, and detaches it. It makes NO Telegram request and touches no
+other file; it refuses unless the profile is in exactly that state and no other
+profile points at the same file.
 `reset_report` is read-only and makes NO Telegram request: it reads the saved
 reset state of every profile folder on the disk (the roster first, then
 profiles that were removed from the bot, marked `in_roster: false`) and the
@@ -1015,6 +1020,59 @@ async def _reset_start(rt, key: str, confirm) -> dict:
     return out
 
 
+async def _detach_shared_session(rt, key: str) -> dict:
+    """v2.72 owner order: delete the SHARED (@local/) session file that the old
+    auto-attach put on a profile whose own bot session was logged out, and
+    detach it. No Telegram request, no logout, no other file is touched.
+
+    Refused unless the profile really is in that state: the attached file is a
+    shared one, the profile's own session was logged out on the owner's order,
+    and no other profile points at the same file.
+    """
+    name = str(key or "")
+    if not _KEY.fullmatch(name):
+        return {"op": "detach_shared_session", "ok": False, "error": "BadKey"}
+    try:
+        account = rt.registry.get(name)
+    except Exception as error:
+        return {"op": "detach_shared_session", "key": name, "ok": False, "error": _class(error)}
+    async with account.engine.lock:
+        data = account.store.reload()
+        attached = str(data.get("session_name") or "")
+        if not attached.startswith("@local/"):
+            return {"op": "detach_shared_session", "key": account.key, "ok": False, "error": "NotShared",
+                    "detail": "no shared session file is attached; nothing was touched"}
+        if not int(data.get("bot_session_logout_at") or 0):
+            return {"op": "detach_shared_session", "key": account.key, "ok": False, "error": "NotLoggedOut",
+                    "detail": "this profile's own session was not logged out; nothing was touched"}
+        try:
+            path = account.sessions.checked_path(attached)
+        except Exception as error:
+            return {"op": "detach_shared_session", "key": account.key, "ok": False, "error": _class(error)}
+        for other_key in rt.registry.keys():
+            if other_key == account.key:
+                continue
+            try:
+                other = rt.registry.get(other_key)
+                other_name = str(other.store.reload().get("session_name") or "")
+                if other_name and other.sessions.checked_path(other_name) == path:
+                    return {"op": "detach_shared_session", "key": account.key, "ok": False,
+                            "error": "SharedWithOtherProfile"}
+            except Exception:
+                continue
+        await account.sessions.close()  # no connection may stay on a file that is about to go
+        try:
+            size = int(path.stat().st_size)
+            path.unlink()
+        except OSError as error:
+            return {"op": "detach_shared_session", "key": account.key, "ok": False, "error": _class(error)}
+        account.store.update(session_name="", library="", session_dead_class="", session_dead_at=0,
+                             session_dead_key="", session_dead_notified_class="")
+        log.info("One shared session file was detached and deleted for one profile (%d bytes); "
+                 "no Telegram request was made", size)
+        return {"op": "detach_shared_session", "key": account.key, "ok": True, "bytes": size}
+
+
 async def run_one_shot_ops(rt, app=None) -> bool:
     """Run the owner-authorised ops of one env value once, before any worker starts.
 
@@ -1106,6 +1164,8 @@ async def run_one_shot_ops(rt, app=None) -> bool:
             results.append(await _archive_probe(rt, keys))
         elif kind == "reset_start":
             results.append(await _reset_start(rt, str(op.get("key") or ""), op.get("confirm")))
+        elif kind == "detach_shared_session":
+            results.append(await _detach_shared_session(rt, str(op.get("key") or "")))
         elif kind == "change_phone_request":
             results.append(await _phone_request(rt, str(op.get("key") or ""), str(op.get("phone") or ""),
                                                confirm=op.get("confirm"),

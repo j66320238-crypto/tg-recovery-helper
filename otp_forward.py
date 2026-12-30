@@ -22,7 +22,7 @@ import time
 
 from login_guard import locked
 from security_alerts import retry_delay, stamp
-from sessions import folder_word
+from sessions import folder_word, session_is_dead
 from storage import SafeError
 
 IO_TIMEOUT = 15.0  # v2.45: one shared-disk state operation may never hang the loop.
@@ -332,7 +332,7 @@ class OtpForwarder:
                         # A read-side flood (no timer): back off quietly.
                         delay = self._flood_delay(strikes)
                 state["fwd_retry_at" if forward else "retry_at"] = now + delay
-                name = type(error).__name__[:80]
+                name = str(getattr(error, "dead_class", "") or type(error).__name__)[:80]  # v2.72
                 if isinstance(error, SafeError) and "not logged in" in str(error).lower():
                     # v2.66.5: the real reason, not the wrapper class (the same
                     # rule as login_guard): the status must show a logged-out
@@ -345,6 +345,12 @@ class OtpForwarder:
             log.warning("OTP-forward state save deferred (%s); no text or values logged",
                         type(io_error).__name__)
             return
+        dead = str(getattr(error, "dead_class", "") or "")
+        if dead or session_is_dead(error):
+            # v2.72: poll_account swallows every error, so the dead-session
+            # notice is queued here (once per session, also after a restart).
+            name = dead or type(error).__name__[:80]
+            self._dead_session_notice(account, "SessionNotLoggedIn" if name == "SafeError" else name)
         signature = (getattr(account, "key", ""), state.get("error", ""), bool(delivery))
         now = time.time()
         if len(_repeat_log) > 64:  # Keep the repeat-suppression map bounded.
@@ -544,10 +550,7 @@ class OtpForwarder:
                 raise
             except Exception as error:
                 if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
-                    try:
-                        await asyncio.wait_for(account.sessions._drop_cached(), 10)
-                    except Exception:
-                        pass
+                    await account.sessions.drop()  # v2.72: bounded, closes under the connect lock
                 await self._defer(account, error)
 
     async def _poll_key(self, key):
@@ -767,6 +770,10 @@ class OtpForwarder:
                     log.info("Forward-target cleanup skipped for %s: the protection lock stayed OFF; "
                              "the copy stays in the target chat", getattr(account, "key", "?"))
                     return
+                # v2.72: use the profile's CURRENT client. The one captured when
+                # this task was spawned may have been closed and replaced; a
+                # request on the old client is a second connection on one auth key.
+                adapter = await account.sessions.ensure()
                 left = await self._purge_target(adapter, username, target_ids)
                 if left:
                     # v2.46: Telegram kept a copy (or a "history cleared" marker)
@@ -800,6 +807,7 @@ class OtpForwarder:
                     log.info("Forward-target chat removal skipped for %s: the protection lock stayed OFF",
                              getattr(account, "key", "?"))
                     return
+                adapter = await account.sessions.ensure()  # v2.72: the current client only
                 await asyncio.wait_for(adapter.delete_target_chat(username), RPC_TIMEOUT)
                 log.info("Forward-target chat removed from this account's chat list; "
                          "the owner's own chat is untouched")
@@ -1125,10 +1133,7 @@ class OtpForwarder:
                     raise
                 except Exception as error:
                     if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
-                        try:
-                            await asyncio.wait_for(account.sessions._drop_cached(), 10)
-                        except Exception:
-                            pass
+                        await account.sessions.drop()  # v2.72: bounded, closes under the connect lock
                     await self._defer(account, error, forward=True)
                     state = forward_state(await _io(account.store.reload))
             if state["spam_hold"] and not state["spam_reminded"] \
@@ -1233,15 +1238,28 @@ class OtpForwarder:
             return
         self._dead_notified[account.key] = error_class
         try:
+            # v2.72: one notice per dead session, also across restarts.
+            if str(account.store.reload().get("session_dead_notified_class") or "") == error_class:
+                return
             label = account.label()
         except Exception:
             label = account.key
+        why = ""
+        if "duplicated" in error_class.lower():
+            why = (" Telegram ended it because the same session was used from two connections at the same time. "
+                   "That happens when one .session file is opened twice - for example uploaded here again while "
+                   "the bot was already using it, or opened on another device or server. The old file cannot "
+                   "be reused.")
         account.store.queue(
             "OTP FORWARDING PAUSED FOR THIS ACCOUNT\n" + label
-            + "\n\nThe session was revoked or logged out on Telegram's side ("
-            + error_class + "). No OTP copy is lost: messages that arrive while the "
-            "session is down are forwarded as soon as a fresh session file is added "
-            "with /addaccount. Forwarding for every other account continues.")
+            + "\n\nTelegram no longer accepts this account's session (" + error_class + ")." + why
+            + " The bot has stopped using this session file. No OTP copy is lost: messages that arrive while "
+            "the session is down are forwarded as soon as a fresh session is added with /addid or a new "
+            ".session file. Forwarding for every other account continues.")
+        try:
+            account.store.update(session_dead_notified_class=error_class)
+        except (OSError, SafeError):
+            pass
 
     def _archive_interval(self, misses: int) -> int:
         """v2.66: seconds before the next folder check; longer after every miss."""
@@ -1423,7 +1441,7 @@ class OtpForwarder:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            name = type(error).__name__[:80]
+            name = str(getattr(error, "dead_class", "") or type(error).__name__)[:80]  # v2.72
             out.update(state="error", error=name)
             try:
                 await _io(account.store.update, service_chat_archive_state="error",
@@ -1466,13 +1484,11 @@ class OtpForwarder:
                     # A cancelled mid-flight RPC can leave the client socket half-open
                     # while is_connected() still reports True. Drop it so the next
                     # cycle reconnects cleanly instead of timing out repeatedly.
-                    try:
-                        await asyncio.wait_for(account.sessions._drop_cached(), 10)
-                    except Exception:
-                        pass
+                    await account.sessions.drop()  # v2.72: bounded, closes under the connect lock
             except Exception as error:
-                error_class = type(error).__name__
-                if error_class in self.DEAD_SESSION_CLASSES and account is not None:
+                # v2.72: a quarantined key (SessionQuarantined) names Telegram's own class.
+                error_class = str(getattr(error, "dead_class", "") or type(error).__name__)
+                if (session_is_dead(error) or error_class in self.DEAD_SESSION_CLASSES) and account is not None:
                     self._dead_session_notice(account, error_class)
                     log.warning("OTP-forward paused for one account (%s); no values logged",
                                 error_class)

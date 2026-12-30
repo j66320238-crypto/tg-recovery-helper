@@ -51,7 +51,7 @@ from device_reset import DeviceResetService, confirm_screen
 import phone_change
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "2.71"
+VERSION = "2.72"
 AUDIT_TIMEOUT = 120            # v2.62: one account's reset check, including the wait for its own lock
 RESET_MONITOR_MIN = 3600       # v2.62: never poll faster than hourly
 RESET_MONITOR_MAX = 21600      # v2.62: never wait longer than six hours between two passes
@@ -222,10 +222,7 @@ class Runtime:
                     raise
                 except Exception as error:
                     if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
-                        try:
-                            await asyncio.wait_for(account.sessions._drop_cached(), 10)
-                        except Exception:
-                            pass
+                        await account.sessions.drop()  # v2.72: bounded, closes under the connect lock
                     log.warning("Official-message follow-up deferred (%s); no values logged",
                                 type(error).__name__)
 
@@ -1599,8 +1596,9 @@ async def begin_reset(update: Update, context: ContextTypes.DEFAULT_TYPE, mode="
     if data["reset_status"] == "waiting":
         await reply(update, context, "This account already has a saved job; no new timer was started.\n\n" + rt.engine.summary())
         return
-    choices = rt.sessions.candidates()
-    if not data["session_name"] and len(choices) != 1:
+    # v2.72: a profile never auto-attaches a session file. With no session
+    # selected the owner picks one (or uploads / uses /addid) first.
+    if not data["session_name"]:
         context.user_data.update(after_session=mode, session_intent_at=int(time.time()))
         await show_sessions(update, context)
         return
@@ -3257,7 +3255,7 @@ def main():
                 return
             async def detect_library():
                 try:
-                    if rt.account_store.data["session_name"] or len(rt.sessions.candidates()) == 1:
+                    if rt.account_store.data["session_name"]:  # v2.72: never auto-attach a file
                         await rt.sessions.ensure()
                         rt.registry.assert_unique()
                 except Exception as error:

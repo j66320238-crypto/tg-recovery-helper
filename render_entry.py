@@ -601,10 +601,14 @@ def _safe_status_payload(tail_lines: int = 40, tail_skip: int = 0) -> dict:
                 "email_tempbox_confirmed_at": (temp_confirmed if type(temp_confirmed) is int else 0),
                 "notices_pending": len(notices),
                 # v2.56: Telegram no longer accepts this account's session.
-                "session_dead": any(
+                # v2.72: the durable quarantine flag counts too (the bot has
+                # stopped using a key Telegram refused), and its class is shown.
+                "session_dead": dead_session_class(d.get("session_dead_class")) or any(
                     dead_session_class((state or {}).get("error"))
                     for state in ((st if isinstance(st, dict) else {}) if d.get("otp_forward_enabled", True) else {},
                                   guard)),
+                "session_dead_class": _safe_word(d.get("session_dead_class")),
+                "session_dead_at": (d.get("session_dead_at") if type(d.get("session_dead_at")) is int else 0),
                 "reset_status": str(d.get("reset_status") or ""),
                 "phase": str(d.get("phase") or ""),
                 # v2.46.2: deadlines and the last error CLASS only (no values),

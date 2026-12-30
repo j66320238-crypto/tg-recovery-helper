@@ -57,7 +57,7 @@ async def logout_bot_session(account) -> dict:
                     raise
                 # The key is already dead (e.g. the first attempt timed out after
                 # Telegram accepted it): the session is logged out.
-            await sessions._drop_cached()
+            await sessions.drop()
         data = account.store.reload()
         name = str(data.get("session_name") or "")
         removed = False
