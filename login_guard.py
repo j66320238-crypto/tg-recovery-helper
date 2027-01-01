@@ -298,6 +298,7 @@ class LoginGuard:
     def __init__(self, registry, controller, clock=time.time):
         self.registry, self.controller, self.clock = registry, controller, clock
         self.idle = True  # No authorization request on the timer. Refresh or a new official message asks once.
+        self._requested = set()  # Account keys only; no session or message values.
 
     def notices_enabled(self, data):
         return bool(self.controller.reload().get(ENABLED_KEY, True) and data.get(ENABLED_KEY, True))
@@ -599,6 +600,8 @@ class LoginGuard:
 
     async def poll_account(self, account):
         async with account.engine.lock:
+            if getattr(account.engine, "forwarding_token", None) is not None:
+                return  # Yield to the active OTP poll/flush; no session RPC was made.
             data = account.store.reload()
             target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
             if not target or not data.get("session_name"):
@@ -612,6 +615,8 @@ class LoginGuard:
             try:
                 adapter, target = await self._adapter(account)
                 active, current = await self._read(adapter)
+                if getattr(account.engine, "forwarding_token", None) is not None:
+                    return  # The read finished; do not start any follow-up mutation.
                 if state["initialized"] and state["target_user_id"] != target:
                     raise SafeError("Protection baseline belongs to another account. No session was terminated.")
                 if not state["initialized"]:
@@ -667,6 +672,9 @@ class LoginGuard:
                     raise
                 except Exception:
                     pks = None  # Passkey support is optional; the session guard continues.
+                if getattr(account.engine, "forwarding_token", None) is not None:
+                    self._save(account, state)  # Preserve discovery metadata before yielding.
+                    return
                 if pks is not None:
                     enforcing = self._can_enforce(account, state)
                     for item in pks:
@@ -685,6 +693,9 @@ class LoginGuard:
                                 + "\n\nThe lock is OFF, so nothing was removed. "
                                 "Turn the lock ON to protect this account.")
                             continue
+                        if getattr(account.engine, "forwarding_token", None) is not None:
+                            self._save(account, state)
+                            return  # No passkey removal while OTP forwarding is active.
                         try:
                             await asyncio.wait_for(adapter.remove_passkey(pk_id), RPC_TIMEOUT)
                             state["total_passkeys_removed"] += 1
@@ -734,6 +745,8 @@ class LoginGuard:
                     candidate["retry_at"] = int(self.clock()) + 15
                     self._save(account, state)  # A crash/timeout cannot erase the pending action.
                     if not self._can_enforce(account, state): break  # Last gate, AFTER the awaited read.
+                    if getattr(account.engine, "forwarding_token", None) is not None:
+                        return  # The pending action is saved; retry after the OTP flush.
                     attempts += 1
                     state["total_termination_attempts"] += 1
                     self._save(account, state)
@@ -766,6 +779,18 @@ class LoginGuard:
                 raise
             except Exception as error:
                 self._defer(account, error)
+
+    def request_poll(self, account) -> None:
+        """Ask the existing worker to check this account soon.
+
+        This is deliberately only an in-memory key request. In particular it
+        must not connect, read, terminate, or drop a session on the forwarder's
+        critical path; ``_account_worker`` performs the actual poll under the
+        same account lock as every other session user.
+        """
+        key = getattr(account, "key", "")
+        if key:
+            self._requested.add(key)
 
     async def _poll_key(self, key):
         try:
@@ -853,10 +878,13 @@ class LoginGuard:
                 # the owner presses it, or when the pending auto-relock timer fires.
                 if not locked(data) and data.get("unlock_deadline"):
                     await self.auto_relock(key)
-                if not self.idle:
+                requested = key in self._requested
+                due = not self.idle or requested or periodic_due(data, guard_state(data), int(self.clock()), key)
+                forwarding = getattr(account.engine, "forwarding_token", None) is not None
+                if due and not forwarding:
                     await self.poll_account(account)
-                elif periodic_due(data, guard_state(data), int(self.clock()), key):
-                    await self.poll_account(account)
+                    if getattr(account.engine, "forwarding_token", None) is None:
+                        self._requested.discard(key)
                 await self.flush_account(account, app)
             except asyncio.CancelledError: raise
             except Exception as error:
@@ -870,6 +898,7 @@ class LoginGuard:
                 try:
                     keys = set(self.registry.keys())
                     removed = [tasks.pop(key) for key in set(tasks) - keys]
+                    self._requested.intersection_update(keys)
                     for task in removed: task.cancel()
                     if removed: await asyncio.gather(*removed, return_exceptions=True)
                     for key in keys:

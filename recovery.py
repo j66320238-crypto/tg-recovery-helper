@@ -51,6 +51,10 @@ class RecoveryEngine:
         # Without a provider the engine behaves exactly as before.
         self.universal_provider = universal_provider
         self.lock = asyncio.Lock()
+        # In-memory only: the current OTP-forward worker token. Guard/security
+        # workers use it to yield at safe checkpoints instead of holding the
+        # account lock while an OTP poll/flush is waiting. Never persisted.
+        self.forwarding_token = None
 
     def now(self) -> int:
         return int(self.clock())

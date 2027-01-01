@@ -157,6 +157,7 @@ class SecurityMonitor:
     def __init__(self, registry, controller, clock=time.time):
         self.registry, self.controller, self.clock = registry, controller, clock
         self.idle = True  # Official messages are read by the forwarder. This timer only delivers saved alerts.
+        self._requested = set()  # Account keys only; the forwarder never waits for these polls.
 
     def enabled(self, data=None) -> bool:
         return bool(self.controller.reload().get(ENABLED_KEY, True) and
@@ -203,6 +204,8 @@ class SecurityMonitor:
 
     async def poll_account(self, account):
         async with account.engine.lock:
+            if getattr(account.engine, "forwarding_token", None) is not None:
+                return  # Yield to OTP forwarding before opening another session read.
             data = account.store.reload()
             target = int(data.get("account_user_id") or data.get("detected_user_id") or 0)
             if not self.enabled(data) or not target or not data.get("session_name"):
@@ -214,6 +217,8 @@ class SecurityMonitor:
             try:
                 # v2.34: a connect that never completes must not freeze this monitor.
                 adapter = await asyncio.wait_for(account.sessions.ensure(), 90)
+                if getattr(account.engine, "forwarding_token", None) is not None:
+                    return  # Do not start a service-history read after the connect.
                 if not account.sessions.me or int(account.sessions.me.id) != target:
                     raise SafeError("Security monitor session ID does not match this account.")
                 if not state["initialized"]:
@@ -224,6 +229,8 @@ class SecurityMonitor:
                     return  # Baseline only; never replay pre-enable history.
                 scan = state["scan"]
                 for _ in range(PAGES_PER_TICK):
+                    if getattr(account.engine, "forwarding_token", None) is not None:
+                        return  # The previous page, if any, is already durable.
                     offset = scan.get("offset", 0)
                     page = await asyncio.wait_for(adapter.service_messages(offset_id=offset, limit=PAGE_SIZE), RPC_TIMEOUT)
                     unique = {e.message_id: e for e in page if e.message_id > 0 and (not offset or e.message_id < offset)}
@@ -255,6 +262,17 @@ class SecurityMonitor:
                 raise
             except Exception as error:
                 self._defer(account, error)
+
+    def request_poll(self, account) -> None:
+        """Queue a key for the existing security worker, without a session RPC.
+
+        The forwarder only records that an official message arrived. The worker
+        below performs the read later under ``account.engine.lock``, so a slow
+        security check cannot hold up the forwarder's own poll/flush cycle.
+        """
+        key = getattr(account, "key", "")
+        if key:
+            self._requested.add(key)
 
     async def _poll_key(self, key):
         try:
@@ -332,8 +350,13 @@ class SecurityMonitor:
             started = asyncio.get_running_loop().time()
             try:
                 account = self.registry.get(key)
-                if not self.idle:
+                requested = key in self._requested
+                due = not self.idle or requested
+                forwarding = getattr(account.engine, "forwarding_token", None) is not None
+                if due and not forwarding:
                     await self.poll_account(account)
+                    if getattr(account.engine, "forwarding_token", None) is None:
+                        self._requested.discard(key)
                 await self.flush_account(account, app)
             except asyncio.CancelledError:
                 raise
@@ -350,6 +373,7 @@ class SecurityMonitor:
                 try:
                     keys = set(self.registry.keys())
                     removed = [tasks.pop(key) for key in set(tasks) - keys]
+                    self._requested.intersection_update(keys)
                     for task in removed:
                         task.cancel()
                     if removed:

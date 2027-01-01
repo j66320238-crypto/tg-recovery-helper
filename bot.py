@@ -210,21 +210,12 @@ class Runtime:
         self.backup = AutoBackup(self.registry, self.store)
 
         async def _official_message_seen(account):
-            # The forwarder is the only reader of the official chat: a new
-            # message asks the login guard and the security monitor once.
-            # Idle workers otherwise only deliver what is already saved.
-            for check in (self.guard.poll_account, self.security.poll_account):
-                try:
-                    # v2.34: a stuck guard/monitor poll must never freeze the
-                    # forwarder's worker; each follow-up gets its own deadline.
-                    await asyncio.wait_for(check(account), 180)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
-                        await account.sessions.drop()  # v2.72: bounded, closes under the connect lock
-                    log.warning("Official-message follow-up deferred (%s); no values logged",
-                                type(error).__name__)
+            # Never run Telegram reads here. The forwarder must be able to
+            # finish poll -> flush before a slow guard/security check can hold
+            # the account lock and delay the next OTP. The existing workers
+            # consume these requests and serialize every session operation.
+            self.guard.request_poll(account)
+            self.security.request_poll(account)
 
         self.otp_forward.on_login = _official_message_seen
         self.otp_forward_task = None

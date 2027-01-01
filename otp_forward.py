@@ -1465,8 +1465,13 @@ class OtpForwarder:
             if times is not None:
                 times[key] = started
             account = None
+            token = None
             try:
                 account = self.registry.get(key)
+                # Mark this worker, not just a boolean: an abandoned/reaped
+                # older worker must never clear a newer worker's priority.
+                token = object()
+                account.engine.forwarding_token = token
                 # v2.40: every step has a hard budget. A hanging RPC, connect or
                 # lock wait can delay one cycle but can never freeze the worker.
                 seen = await asyncio.wait_for(self.poll_account(account), self.POLL_BUDGET)
@@ -1495,6 +1500,10 @@ class OtpForwarder:
                 else:
                     log.warning("OTP-forward account worker deferred (%s); no values logged",
                                 error_class)
+            finally:
+                if (account is not None and token is not None
+                        and getattr(account.engine, "forwarding_token", None) is token):
+                    account.engine.forwarding_token = None
             # A slow/revoked account cannot delay another account's loop.
             elapsed = asyncio.get_running_loop().time() - started
             await asyncio.sleep(max(1, INTERVAL - elapsed))
