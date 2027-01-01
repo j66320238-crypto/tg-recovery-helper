@@ -743,6 +743,37 @@ class PasskeyGuardTests(unittest.IsolatedAsyncioTestCase):
         notices = self.a.store.reload().get("notices", [])
         self.assertTrue(any("NEW PASSKEY REMOVED" in n and "Stranger Key" in n for n in notices))
 
+    async def test_forwarding_yield_leaves_new_passkey_for_next_poll(self):
+        await self.guard.poll_account(self.a)
+        self.now[0] += 10
+        self.api.pks.append(NS(key_id="pk2", name="Stranger Key", created_at=self.now[0]))
+        original_can_enforce = self.guard._can_enforce
+        passkeys_read = [False]
+
+        async def read_and_mark():
+            passkeys_read[0] = True
+            return list(self.api.pks)
+
+        self.api.passkeys = AsyncMock(side_effect=read_and_mark)
+
+        def can_enforce(account, state):
+            result = original_can_enforce(account, state)
+            if passkeys_read[0] and getattr(account.engine, "forwarding_token", None) is None:
+                account.engine.forwarding_token = object()
+            return result
+
+        self.guard._can_enforce = can_enforce
+        try:
+            await self.guard.poll_account(self.a)
+        finally:
+            self.a.engine.forwarding_token = None
+            self.guard._can_enforce = original_can_enforce
+        self.assertEqual(self.state()["passkey_known"], [])
+        self.assertEqual(self.api.remove_requests, [])
+
+        await self.guard.poll_account(self.a)
+        self.assertEqual(self.api.remove_requests, ["pk2"])
+
     async def test_new_passkey_kept_and_noticed_while_lock_off(self):
         await self.guard.poll_account(self.a)
         await self.guard.set_lock(self.a.key, False)

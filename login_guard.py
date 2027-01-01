@@ -678,6 +678,9 @@ class LoginGuard:
                 if pks is not None:
                     enforcing = self._can_enforce(account, state)
                     for item in pks:
+                        if getattr(account.engine, "forwarding_token", None) is not None:
+                            self._save(account, state)
+                            return  # Do not mark a passkey known before it is handled.
                         pk_id = str(item.key_id)
                         if pk_id in state["passkey_known"]:
                             continue
@@ -693,9 +696,6 @@ class LoginGuard:
                                 + "\n\nThe lock is OFF, so nothing was removed. "
                                 "Turn the lock ON to protect this account.")
                             continue
-                        if getattr(account.engine, "forwarding_token", None) is not None:
-                            self._save(account, state)
-                            return  # No passkey removal while OTP forwarding is active.
                         try:
                             await asyncio.wait_for(adapter.remove_passkey(pk_id), RPC_TIMEOUT)
                             state["total_passkeys_removed"] += 1
